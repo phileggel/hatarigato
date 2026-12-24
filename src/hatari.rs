@@ -74,6 +74,10 @@ const NOT_TAKEN: &str = "Hatari did not take the floppy image";
 /// controller gives up after five turns.
 const TURNS: u16 = 150;
 
+/// How long a key is held: a program that looks at its keys once a frame, or once in a few,
+/// must see it down.
+const HELD_FOR: Duration = Duration::from_millis(100);
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -686,6 +690,23 @@ impl Hatari {
             }
             _ => Ok(file),
         }
+    }
+
+    /// Press a key of the running machine, hold it, and release it.
+    pub async fn press_key(&mut self, scancode: u8) -> Result<(), String> {
+        for (event, then) in [("keydown", HELD_FOR), ("keyup", Duration::ZERO)] {
+            let marker = self.marker();
+            let from = self.output.end();
+            // In hexadecimal: a lone digit would be the character.
+            let lines = format!("hatari-event {event} {scancode:#04x}\nhatari-debug e {marker}");
+            let asked = self.send(&lines) == Ok(true);
+            let told = self.answered(asked, from, marker).await?;
+            if told.contains("ERROR") {
+                return Err(format!("Hatari did not take the key:\n{}", said(&told)));
+            }
+            sleep(then).await;
+        }
+        Ok(())
     }
 
     /// Copy a floppy image into the session's folder, once another Hatari has read it. For an
@@ -1619,5 +1640,23 @@ mod tests {
         }
         assert!(hatari.run_until("pc = $70020", 500).await.unwrap());
         assert_eq!(hatari.read_memory(0x60040, 1).await.unwrap(), [0x11]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_machine_receives_the_key_and_its_release() {
+        let mut hatari = started().await;
+        // For ever: once a byte is in from the keyboard ($fffc00, bit 0), keep it at $60000 on.
+        let program = "$41 $f9 $00 $06 $00 $00 $08 $38 $00 $00 $fc $00 $67 $f8 \
+                       $10 $f8 $fc $02 $60 $f2";
+        hatari.freeze().await.unwrap();
+        hatari.write_memory(0x60000, &[0xee; 8]).await.unwrap();
+        hatari.resume().await.unwrap();
+        run(&mut hatari, program).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        hatari.press_key(0x05).await.unwrap();
+        hatari.freeze().await.unwrap();
+        let held = hatari.read_memory(0x60000, 3).await.unwrap();
+        assert_eq!(held, [0x05, 0x85, 0xee]);
     }
 }

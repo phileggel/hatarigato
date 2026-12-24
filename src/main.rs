@@ -139,6 +139,20 @@ struct StateRequest {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct KeyRequest {
+    /// The key's scancode on an ST, in hexadecimal, such as 0x39 for the space bar, 0x1c for
+    /// Return, 0x01 for Escape or 0x3b for F1.
+    scancode: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Pressed {
+    scancode: String,
+    state: State,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FloppyRequest {
     /// Path of the floppy image.
     file: PathBuf,
@@ -175,6 +189,18 @@ fn address(told: &str) -> Result<u32, String> {
         .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u32::from_str_radix(digits, 16).ok())
         .ok_or_else(|| format!("{told:?} is no address: 0x and hexadecimal digits are needed"))
+}
+
+/// The scancode of a key that an ST has.
+fn key(told: &str) -> Result<u8, String> {
+    address(told)
+        .ok()
+        .and_then(|code| u8::try_from(code).ok())
+        .filter(|code| {
+            matches!(code, 0x01..=0x36 | 0x38..=0x44 | 0x47 | 0x48 | 0x4a | 0x4b | 0x4d | 0x4e
+                | 0x50 | 0x52 | 0x53 | 0x60..=0x72)
+        })
+        .ok_or_else(|| format!("{told:?} is no key of an ST: 0x and its scancode are needed"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -346,6 +372,23 @@ impl Hatarigato {
         Ok(Json(Ran {
             state: State::Frozen,
             met,
+        }))
+    }
+
+    /// Press a key of the running machine, hold it for a tenth of a second, and release it.
+    #[tool]
+    async fn press_key(
+        &self,
+        Parameters(request): Parameters<KeyRequest>,
+    ) -> Result<Json<Pressed>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, false).await?;
+        let scancode = key(&request.scancode)?;
+        let done = session.as_mut().unwrap().press_key(scancode).await;
+        over(&mut session, done)?;
+        Ok(Json(Pressed {
+            scancode: format!("{scancode:#04x}"),
+            state: State::Running,
         }))
     }
 
