@@ -229,11 +229,12 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
         ("all", "condition comparison missing"),
     ] {
         let request = json!({"condition": condition, "frames": 1});
-        let refused = server.call("run_until", request).unwrap_err();
+        let refused = server.call("run_until", request.clone()).unwrap_err();
         assert!(refused.contains(said), "{refused}");
-        assert!(
-            !refused.contains("(dec)") && !refused.contains(":once"),
-            "{refused}"
-        );
+        assert_eq!(server.call("run_until", request).unwrap_err(), refused);
+        // Hatari's last word points at the fault.
+        let last = refused.lines().last().unwrap();
+        assert!(last.trim_start().starts_with("^-"), "{refused}");
+        assert!(!refused.contains(":once"), "{refused}");
     }
 }
