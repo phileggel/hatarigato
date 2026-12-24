@@ -33,3 +33,7 @@ stops there.
 [ShirazMCP](https://github.com/shazz/ShirazMCP) (MIT) does this and much more, in Rust.
 Its way of freezing the CPU with a breakpoint, and of confirming each debugger command by
 a marker of its own, is worth following; code taken from it carries its licence notice.
+
+## Licence
+
+[MIT](LICENSE).
