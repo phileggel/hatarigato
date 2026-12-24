@@ -22,8 +22,8 @@ Look first for the shapes this code is prone to:
 - **A statement the repository does not bear out**, in a document or a comment: a command
   that fails as written, a path that does not resolve, a rule a hook contradicts.
 
-Work in a scratch copy, about five minutes. `python3 -m unittest tests.test_hatari` runs
-one file.
+Work in a scratch copy, about five minutes. `cargo test --test server` runs one file of the
+Rust tests, `python3 -m unittest tests.test_hatari` one of the Python tests.
 
 One more thing to report, on a line of its own: a game's title or address, a ROM or disk
 image, a private project's name or path. This repository is public.

@@ -37,8 +37,11 @@ and this file and the project's documents hold only what is this project's own.
   Scopes are the tool groups: `session`, `machine`, `state`, `screen`. The description is
   imperative, starts in lowercase, is at most 100 characters and ends with no period. A
   body is five lines at most, and carries no `Co-Authored-By`.
-- The gate is the pre-push hook: tests and `ruff`. Once per clone:
+- The gate is the pre-push hook: `cargo fmt --check`, `cargo clippy` with no warning,
+  `cargo test`, and `ruff` and the tests for what is in Python. Once per clone:
   `git config core.hooksPath .githooks`. The `Quality` workflow runs the same on GitHub.
+- The Python driver is what the Rust server is ported from. A change that ports a part of
+  it removes that part.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
 - Every change gets one pass of `python-reviewer` before it is pushed: code, a script or a
