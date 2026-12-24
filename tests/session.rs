@@ -86,7 +86,7 @@ exec 3<>"$fifo"
 {first}
 while read -r _ word value <&3; do
     [ "$word" = e ] && value "$value"
-    [ "$word" = b ] && {{ echo "1. CPU breakpoint condition(s) matched 1 times."; debugger; }}
+    [ "$word" = b ] && {{ printf '1. CPU breakpoint condition(s) matched 1 times.\n\t%s\n' "$value"; debugger; }}
     [ "$word" = quit ] && quit
 done
 "#

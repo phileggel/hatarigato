@@ -295,19 +295,21 @@ impl Hatari {
     /// here and below: its state cannot be known.
     pub async fn freeze(&mut self) -> Result<(), String> {
         let from = self.output.end();
-        // A condition that always holds: the debugger opens at the next instruction, and
-        // only then reads its stdin.
-        let mut asked = self.send("hatari-debug b pc > 0 :once") == Ok(true);
-        for _ in 0..2 {
+        // A condition that always holds, and that no other breakpoint has: the debugger opens
+        // at the next instruction, and only then reads its stdin.
+        let own = format!("pc < $8{:07x} :once", self.marker());
+        let mut asked = self.send(&format!("hatari-debug b {own}")) == Ok(true);
+        // Once for each other stop there can be: by hand, or by one of a run's breakpoints.
+        for _ in 0..5 {
             let marker = self.marker();
             asked = asked && self.write(&format!("e {marker}")).await;
             let told = self.answered(asked, from, marker).await?;
-            if told.contains(MATCHED) {
+            if told.contains(&format!("\t{own}\n")) {
                 self.frozen = true;
                 return Ok(());
             }
-            // The debugger was already open, by hand from the window, and the breakpoint is
-            // still to be read: let go of that one.
+            // The debugger was already open, and the breakpoint is still to be read: let go of
+            // that stop.
             asked = self.write("c").await;
         }
         Err(self.lost("Hatari does not stop where asked").await)
@@ -365,10 +367,13 @@ impl Hatari {
             return Err(self.lost(&why).await);
         };
         let last = now + u64::from(frames) - 1;
-        let told = self.ask(&format!("b VBL > {last} :once")).await?;
-        if !told.contains(TAKEN) {
-            let why = format!("Hatari refuses the limit:\n{told}");
-            return Err(self.lost(&why).await);
+        // A reset of the machine, from the window, sets its frame counter back.
+        for bound in [format!("VBL > {last}"), format!("VBL < {now}")] {
+            let told = self.ask(&format!("b {bound} :once")).await?;
+            if !told.contains(TAKEN) {
+                let why = format!("Hatari refuses the limit:\n{told}");
+                return Err(self.lost(&why).await);
+            }
         }
 
         let from = self.output.end();
@@ -405,8 +410,16 @@ impl Hatari {
         };
         self.frozen = true;
         // Both can match at once.
-        let first = format!("1. {MATCHED}");
-        Ok(told.lines().any(|line| line.starts_with(&first)))
+        let matched = |number: u32| {
+            let sign = format!("{number}. {MATCHED}");
+            told.lines().any(|line| line.starts_with(&sign))
+        };
+        if matched(3) && !matched(1) {
+            return Err("the machine was reset before the condition was met: \
+                        it is frozen there"
+                .into());
+        }
+        Ok(matched(1))
     }
 
     /// Freeze a machine left in the middle of a run, and leave it no breakpoint.
@@ -934,5 +947,39 @@ mod tests {
         assert!(hatari.ask("b").await.unwrap().contains(none));
         hatari.registers().await.unwrap();
         hatari.resume().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_run_that_ends_as_it_is_cancelled_leaves_nothing_behind() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        let run = hatari.run_until("pc = 1", 5);
+        timeout(Duration::from_millis(20), run).await.unwrap_err();
+        // The limit is reached, and what Hatari wrote of it is not read yet.
+        std::thread::sleep(Duration::from_millis(500));
+        hatari.halt().await.unwrap();
+        hatari.resume().await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+        // It still runs: its fifo is read.
+        let (marker, from) = (hatari.marker(), hatari.output.end());
+        hatari.send(&format!("hatari-debug e {marker}")).unwrap();
+        assert!(hatari.answer(from, marker).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_machine_reset_during_a_run_is_told() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        let fifo = hatari.fifo.clone();
+        let reset = tokio::spawn(async move {
+            sleep(Duration::from_millis(500)).await;
+            fs::write(fifo, "hatari-shortcut warmreset\n").unwrap();
+        });
+        let why = hatari.run_until("pc = 1", 200).await.unwrap_err();
+        assert!(why.starts_with("the machine was reset"), "{why}");
+        reset.await.unwrap();
+        hatari.registers().await.unwrap();
     }
 }
