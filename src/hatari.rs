@@ -422,11 +422,11 @@ impl Hatari {
             let said: Vec<&str> = told
                 .lines()
                 // What was asked is written back, before what is said of it.
-                .filter(|line| !line.ends_with(&command) && !line.starts_with("= %"))
+                .filter(|line| !line.ends_with(&command))
                 .collect();
             return Err(format!(
                 "Hatari refuses the condition:\n{}",
-                said.join("\n")
+                said.join("\n").trim_end()
             ));
         }
         let told = self.ask("e VBL").await?;
@@ -625,7 +625,14 @@ impl Hatari {
         let marker = self.marker();
         let from = self.output.end();
         let asked = self.write(&format!("{command}\ne {marker}")).await;
-        self.answered(asked, from, marker).await
+        let told = self.answered(asked, from, marker).await?;
+        // The marker is never the same: neither its question, written back, nor its value
+        // is part of the answer.
+        let (question, value) = (format!("> e {marker}"), format!("#{marker} (dec)"));
+        let told = told
+            .lines()
+            .take_while(|line| *line != question && !line.contains(&value));
+        Ok(told.map(|line| format!("{line}\n")).collect())
     }
 
     async fn answered(&mut self, asked: bool, from: usize, marker: u32) -> Result<String, String> {
