@@ -1,4 +1,5 @@
 mod hatari;
+mod screen;
 mod script;
 
 use std::error::Error;
@@ -7,8 +8,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
@@ -139,6 +142,13 @@ struct ScriptRequest {
 struct Returned {
     /// What the script returned. An empty table is a list.
     returned: serde_json::Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CaptureRequest {
+    /// Path of the PNG file.
+    file: PathBuf,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -349,6 +359,23 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         let returned = script::run(&mut session, &request.script, &context).await?;
         Ok(Json(Returned { returned }))
+    }
+
+    /// Capture the screen of the frozen machine as a PNG of 320x200 pixels, in low resolution on
+    /// an ST or a Mega ST, and keep it in a new file. One that is already there is refused. It
+    /// is rebuilt from the video memory and the palette as they are now: a program that changes
+    /// them while a frame is drawn shows more than that.
+    #[tool]
+    async fn capture(
+        &self,
+        Parameters(request): Parameters<CaptureRequest>,
+    ) -> Result<CallToolResult, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let done = session.as_mut().unwrap().capture(&request.file).await;
+        let png = over(&mut session, done)?;
+        let image = ContentBlock::image(BASE64_STANDARD.encode(png), "image/png");
+        Ok(CallToolResult::success(vec![image]))
     }
 
     /// Save the whole state of the frozen machine, its floppy included, to a new file. One
