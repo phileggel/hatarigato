@@ -3,14 +3,18 @@ mod hatari;
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio};
+use rmcp::service::RequestContext;
+use rmcp::{
+    RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
@@ -73,6 +77,7 @@ impl Hatarigato {
     async fn start(
         &self,
         Parameters(request): Parameters<StartRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<Started>, String> {
         let mut session = self.session.lock().await;
         if let Some(hatari) = session.as_mut() {
@@ -87,14 +92,18 @@ impl Hatarigato {
         if request.memory_kib <= 14 {
             return Err(format!("memory_kib: {} KiB is no size", request.memory_kib));
         }
-        let hatari = Hatari::start(&Settings {
+        let settings = Settings {
             tos: request.tos,
             floppy: request.floppy,
             machine: request.machine,
             memory_kib: request.memory_kib,
             window: request.window,
-        })
-        .await?;
+        };
+        let hatari = tokio::select! {
+            started = Hatari::start(&settings) => started?,
+            // Nobody will be told of this session: none is left.
+            () = context.ct.cancelled() => return Err("cancelled".into()),
+        };
         let started = Started {
             hatari: hatari.version.clone(),
             machine: request.machine,
@@ -115,7 +124,7 @@ impl Hatarigato {
         if let Some(why) = hatari.died().await {
             return Err(why);
         }
-        let (ended, status) = hatari.end().await;
+        let (ended, status) = hatari.end().await?;
         Ok(Json(Stopped { ended, status }))
     }
 }
@@ -129,17 +138,28 @@ impl ServerHandler for Hatarigato {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() -> ExitCode {
     log();
-    let ended = tokio::select! {
-        ended = serve() => ended,
-        () = nobody_reads() => Err("the client no longer reads the answers".into()),
-    };
-    if let Err(why) = ended {
-        eprintln!("{why}");
-        // Not a return: the runtime would first wait for the pending read of stdin.
-        process::exit(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime needs nothing that can be missing");
+    let ended = runtime.block_on(async {
+        tokio::select! {
+            ended = serve() => ended,
+            why = told_to_end() => Err(why.into()),
+            () = nobody_reads() => Err("the client no longer reads the answers".into()),
+        }
+    });
+    // The session goes with the tasks that hold it. Dropped, the runtime would first wait
+    // for the pending read of stdin.
+    runtime.shutdown_background();
+    match ended {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -149,6 +169,16 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     };
     server.serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+/// Ends on the signals that ask a program to end, so that it cleans up after itself.
+async fn told_to_end() -> &'static str {
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM can be handled");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT can be handled");
+    tokio::select! {
+        _ = term.recv() => "ended by SIGTERM",
+        _ = int.recv() => "ended by SIGINT",
+    }
 }
 
 /// What the SDK has to say goes to stderr. A message it cannot parse gets no answer, and

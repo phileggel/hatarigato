@@ -109,6 +109,13 @@ impl Server {
         text
     }
 
+    /// Close the reading end of its stdout. The thread that reads it lets go once a line
+    /// finds nobody to take it: the answer to one more request.
+    pub fn stop_reading(&mut self) {
+        self.lines = None;
+        self.send(json!({"jsonrpc": "2.0", "id": 0, "method": "ping"}));
+    }
+
     pub fn wait(&mut self) -> ExitStatus {
         let start = Instant::now();
         while start.elapsed() < LIMIT {

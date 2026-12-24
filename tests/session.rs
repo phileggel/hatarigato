@@ -11,6 +11,8 @@ use common::{Server, children, gone};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+const SOUND: &str = "Hatari v2.6.1 - the emulator";
+
 /// A shell script that answers as Hatari does: its version, then the command fifo. What
 /// differs from a sound one is given: its version line, and what it does when told to
 /// quit.
@@ -20,6 +22,11 @@ struct False {
 
 impl False {
     fn new(version: &str, on_quit: &str) -> Self {
+        Self::with(version, "", on_quit)
+    }
+
+    /// `first` runs once the fifo is there, before any command is read.
+    fn with(version: &str, first: &str, on_quit: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let script = format!(
             r#"#!/bin/sh
@@ -32,6 +39,7 @@ done
 quit() {{ {on_quit}; }}
 mkfifo "$fifo"
 exec 3<>"$fifo"
+{first}
 while read -r _ word value <&3; do
     [ "$word" = e ] && echo "= #$value (dec)"
     [ "$word" = quit ] && quit
@@ -47,7 +55,7 @@ done
     }
 
     fn sound() -> Self {
-        Self::new("Hatari v2.6.1 - the emulator", "exit 0")
+        Self::new(SOUND, "exit 0")
     }
 
     fn path(&self, name: &str) -> String {
@@ -159,7 +167,7 @@ fn a_shown_window_with_no_display_is_refused() {
 
 #[test]
 fn a_hatari_that_will_not_quit_is_ended_and_said_so() {
-    let deaf = False::new("Hatari v2.6.1 - the emulator", ":");
+    let deaf = False::new(SOUND, ":");
     let mut server = deaf.server();
     server.call("start", deaf.request()).unwrap();
     let pid = children(server.child.id())[0];
@@ -172,7 +180,7 @@ fn a_hatari_that_will_not_quit_is_ended_and_said_so() {
 
 #[test]
 fn a_hatari_that_ignores_sigterm_is_killed() {
-    let deaf = False::new("Hatari v2.6.1 - the emulator", "trap '' TERM");
+    let deaf = False::new(SOUND, "trap '' TERM");
     let mut server = deaf.server();
     server.call("start", deaf.request()).unwrap();
     assert_eq!(
@@ -234,4 +242,158 @@ fn no_hatari_outlives_its_server() {
     killed.child.kill().unwrap();
     killed.child.wait().unwrap();
     assert!(gone(pid));
+}
+
+#[test]
+fn a_named_pipe_is_no_image_and_is_not_waited_for() {
+    let hatari = False::sound();
+    let made = std::process::Command::new("mkfifo")
+        .arg(hatari.path("pipe.img"))
+        .status();
+    assert!(made.unwrap().success());
+    let mut server = hatari.server();
+    for key in ["tos", "floppy"] {
+        let mut request = hatari.request();
+        request[key] = json!(hatari.path("pipe.img"));
+        let refused = server.call("start", request).unwrap_err();
+        assert!(refused.ends_with("pipe.img: not a file"), "{refused}");
+    }
+}
+
+#[test]
+fn a_hatari_that_falls_when_told_to_quit_did_not_quit() {
+    let hatari = False::new(SOUND, "kill -SEGV $$");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let fell = server.call("stop", json!({})).unwrap_err();
+    assert!(
+        fell.starts_with("Hatari ended on its own: signal 11. The end of its log:\n"),
+        "{fell}"
+    );
+}
+
+#[test]
+fn the_machine_works_on_a_copy_and_away_from_the_users_settings() {
+    let hatari = False::with(
+        SOUND,
+        r#"echo written >> "${fifo%/*}/floppy/disk.st"; echo "home is $HOME""#,
+        "exit 3",
+    );
+    let mut server = hatari.server();
+    let mut request = hatari.request();
+    request["floppy"] = json!(hatari.path("disk.st"));
+    server.call("start", request).unwrap();
+    let log = server.call("stop", json!({})).unwrap_err();
+    assert!(log.contains("home is <session>\n"), "{log}");
+    assert!(
+        log.contains("Inserted disk '<session>/floppy/disk.st'"),
+        "{log}"
+    );
+    let floppy = fs::read_to_string(hatari.path("disk.st")).unwrap();
+    assert_eq!(floppy, "a floppy");
+}
+
+#[test]
+fn a_cancelled_start_leaves_no_session() {
+    let slow = False::with(SOUND, "sleep 1", "exit 0");
+    let mut server = slow.server();
+    let call = json!({"name": "start", "arguments": slow.request()});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(400));
+    let pid = children(server.child.id())[0];
+    let which = json!({"requestId": 7});
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": which
+    }));
+    assert!(gone(pid));
+    assert_eq!(
+        server.call("stop", json!({})).unwrap_err(),
+        "no session is up"
+    );
+    assert_eq!(slow.sessions(), 0);
+}
+
+#[test]
+fn a_script_that_hides_hatari_is_refused() {
+    let hatari = False::sound();
+    let script = format!("#!/bin/sh\n'{}' \"$@\"\n", hatari.path("hatari"));
+    fs::write(hatari.path("wrapper"), script).unwrap();
+    let mode = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(hatari.path("wrapper"), mode).unwrap();
+    let mut server = Server::start_with(&[("HATARI", &hatari.path("wrapper"))]);
+    server.handshake();
+    let refused = server.call("start", hatari.request()).unwrap_err();
+    assert!(
+        refused.starts_with("$HATARI starts Hatari as another"),
+        "{refused}"
+    );
+    assert!(children(server.child.id()).is_empty());
+}
+
+#[test]
+fn a_hatari_asked_its_version_does_not_outlive_the_server_either() {
+    let hatari = False::sound();
+    fs::write(hatari.path("hatari"), "#!/bin/sh\nexec sleep 60\n").unwrap();
+    let mut server = hatari.server();
+    let call = json!({"name": "start", "arguments": hatari.request()});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(300));
+    let pid = children(server.child.id())[0];
+    server.child.kill().unwrap();
+    assert!(gone(pid));
+}
+
+#[test]
+fn a_client_that_stops_reading_leaves_no_folder() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    assert_eq!(hatari.sessions(), 1);
+    server.stop_reading();
+    assert!(!server.wait().success());
+    assert_eq!(hatari.sessions(), 0);
+}
+
+#[test]
+fn a_server_told_to_end_leaves_no_folder() {
+    let hatari = False::sound();
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut server = hatari.server();
+        server.call("start", hatari.request()).unwrap();
+        let pid = children(server.child.id())[0];
+        // SAFETY: the server is this test's own.
+        unsafe { libc::kill(server.child.id() as i32, signal) };
+        assert!(!server.wait().success());
+        assert!(gone(pid));
+        assert_eq!(hatari.sessions(), 0);
+    }
+}
+
+#[test]
+fn a_machine_other_than_the_one_asked_is_refused() {
+    for said in [
+        " ==> Switching to ST mode with 68000 now.",
+        "unsupported Falcon ST-RAM amount 3, changing to 4 KB",
+    ] {
+        let hatari = False::with(SOUND, &format!("echo '{said}'"), "exit 0");
+        let mut server = hatari.server();
+        let refused = server.call("start", hatari.request()).unwrap_err();
+        assert!(
+            refused.starts_with("Hatari did not take the machine"),
+            "{refused}"
+        );
+        assert!(refused.contains(said.trim()), "{refused}");
+    }
+}
+
+#[test]
+fn a_start_that_fails_tells_the_last_words() {
+    let lines = "i=0; while [ $i -lt 5000 ]; do echo line $i; i=$((i+1)); done; echo last; exit 1";
+    let hatari = False::with(SOUND, lines, "exit 0");
+    let refused = hatari.server().call("start", hatari.request()).unwrap_err();
+    assert!(
+        refused.starts_with("Hatari did not start: exit code 1"),
+        "{refused}"
+    );
+    assert!(refused.ends_with("line 4999\nlast"), "{refused}");
 }

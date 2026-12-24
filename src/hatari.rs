@@ -18,6 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 /// The oldest Hatari this is known to drive.
@@ -33,6 +34,10 @@ const END: Duration = Duration::from_secs(5);
 /// How much of Hatari's output is kept, and how much of it a refusal shows.
 const KEPT: usize = 256 * 1024;
 const SHOWN_LINES: usize = 20;
+
+/// What Hatari writes when it goes on with another machine, or another memory size, than
+/// the one asked.
+const CHANGED: [&str; 2] = [" ==> Switching to ", "ST-RAM amount"];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +84,8 @@ pub struct Hatari {
     /// debugger is up.
     _stdin: ChildStdin,
     output: Arc<Output>,
+    /// Ends once Hatari can write nothing more.
+    collected: JoinHandle<()>,
     fifo: PathBuf,
     folder: TempDir,
     pub version: String,
@@ -147,18 +154,20 @@ impl Hatari {
         let output = Arc::new(Output::default());
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .map_err(|why| format!("no pipe: {why}"))?;
-        tokio::spawn(collect(reader, output.clone()));
+        let collected = tokio::spawn(collect(reader, output.clone()));
         let mut hatari = Hatari {
             _stdin: child.stdin.take().expect("stdin is piped"),
             child,
             output,
+            collected,
             fifo,
             folder,
             version,
             marker: 0,
         };
         if let Err(why) = hatari.ready(settings.floppy.is_some()).await {
-            hatari.end().await;
+            let _ = hatari.end().await;
+            hatari.last_words().await;
             return Err(format!("{why}{}", hatari.log()));
         }
         Ok(hatari)
@@ -193,8 +202,19 @@ impl Hatari {
         timeout(ANSWER, answered)
             .await
             .unwrap_or_else(|_| Err("Hatari does not answer".into()))?;
+        // A script that starts Hatari and waits for it would hide it: what ends the script
+        // leaves Hatari running.
+        if !self.child.id().is_some_and(|pid| holds(pid, &self.fifo)) {
+            return Err("$HATARI starts Hatari as another process: \
+                        name Hatari itself, or a script that ends in `exec`"
+                .into());
+        }
+        let output = self.output.text.lock().unwrap();
+        if CHANGED.iter().any(|sign| output.contains(sign)) {
+            return Err("Hatari did not take the machine or its memory as asked".into());
+        }
         // Hatari starts all the same with a floppy image it could not take.
-        if floppy && !self.output.text.lock().unwrap().contains("Inserted disk '") {
+        if floppy && !output.contains("Inserted disk '") {
             return Err("Hatari did not take the floppy image".into());
         }
         Ok(())
@@ -224,31 +244,40 @@ impl Hatari {
     /// If Hatari ended on its own, how it did, with the end of its log.
     pub async fn died(&mut self) -> Option<String> {
         let status = self.child.try_wait().ok()??;
-        // What it wrote last may still be in the pipe.
-        sleep(Duration::from_millis(50)).await;
-        Some(format!(
-            "Hatari ended on its own: {}{}",
-            told(status),
-            self.log()
-        ))
+        Some(self.fell(status).await)
     }
 
-    /// End Hatari: asked first, then made to.
-    pub async fn end(&mut self) -> (Ended, String) {
+    /// Hatari is gone, and what it wrote last may still be in the pipe. The wait is
+    /// bounded: a process it left behind would hold the pipe open.
+    async fn last_words(&mut self) {
+        let _ = timeout(Duration::from_secs(1), &mut self.collected).await;
+    }
+
+    async fn fell(&mut self, status: ExitStatus) -> String {
+        self.last_words().await;
+        let status = told(status);
+        format!("Hatari ended on its own: {status}{}", self.log())
+    }
+
+    /// End Hatari: asked first, then made to. An error is a Hatari that fell instead.
+    pub async fn end(&mut self) -> Result<(Ended, String), String> {
         let asked = self.send("hatari-debug quit").unwrap_or(false);
         if asked && let Ok(Ok(status)) = timeout(END, self.child.wait()).await {
-            return (Ended::Quit, told(status));
+            if status.success() {
+                return Ok((Ended::Quit, told(status)));
+            }
+            return Err(self.fell(status).await);
         }
         if let Some(pid) = self.child.id() {
             // SAFETY: the child is not reaped yet, so its pid is still its own.
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         if let Ok(Ok(status)) = timeout(END, self.child.wait()).await {
-            return (Ended::Terminated, told(status));
+            return Ok((Ended::Terminated, told(status)));
         }
         let _ = self.child.start_kill();
         let status = self.child.wait().await;
-        (Ended::Killed, status.map_or_else(|e| e.to_string(), told))
+        Ok((Ended::Killed, status.map_or_else(|e| e.to_string(), told)))
     }
 
     /// The end of what Hatari wrote, ready to close a message. The session's folder has a
@@ -300,6 +329,7 @@ async fn version(exe: &std::ffi::OsStr) -> Result<String, String> {
         .arg("--version")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    die_with_this_process(&mut command);
     let told = timeout(ANSWER, command.output())
         .await
         .map_err(|_| format!("{name} --version does not end"))?
@@ -329,10 +359,11 @@ async fn version(exe: &std::ffi::OsStr) -> Result<String, String> {
 /// The absolute path of a file that is there and can be read.
 fn readable(file: &Path) -> Result<PathBuf, String> {
     let refused = |why| format!("{}: {why}", file.display());
-    let opened = File::open(file).map_err(refused)?;
-    if !opened.metadata().map_err(refused)?.is_file() {
+    // Asked before it is opened: opening a named pipe waits for its writer.
+    if !fs::metadata(file).map_err(refused)?.is_file() {
         return Err(format!("{}: not a file", file.display()));
     }
+    File::open(file).map_err(refused)?;
     path::absolute(file).map_err(refused)
 }
 
@@ -344,6 +375,19 @@ fn copied(floppy: &Path, folder: &Path) -> Result<PathBuf, String> {
         .and_then(|()| fs::copy(&from, &to))
         .map_err(|why| format!("{}: not copied: {why}", floppy.display()))?;
     Ok(to)
+}
+
+/// Whether a process has this file open.
+fn holds(pid: u32, file: &Path) -> bool {
+    // The kernel names a file with no link left in its path.
+    let (Ok(open), Ok(file)) = (
+        fs::read_dir(format!("/proc/{pid}/fd")),
+        fs::canonicalize(file),
+    ) else {
+        return false;
+    };
+    open.flatten()
+        .any(|fd| fs::read_link(fd.path()).is_ok_and(|held| held == file))
 }
 
 fn has_display() -> bool {
