@@ -597,6 +597,7 @@ fn memory_is_read_and_written_only_while_frozen_and_in_ram() {
             9,
             "0xffffffff to 0x100000008 is not all in RAM",
         ),
+        ("0x70000", usize::MAX, "is not all in RAM"),
         ("0x70000", 0, "the length is 0"),
         ("70000", 1, "\"70000\" is no address"),
         ("0x+7", 1, "\"0x+7\" is no address"),
@@ -670,4 +671,15 @@ fn an_earlier_read_is_not_taken_for_a_new_one() {
     );
     let refused = server.call("read_memory", read).unwrap_err();
     assert!(refused.starts_with("nothing was read"), "{refused}");
+}
+
+#[test]
+fn hatari_is_found_from_where_the_server_was_started() {
+    // A path, then an entry of $PATH, both relative.
+    for (key, value) in [("HATARI", "./hatari"), ("PATH", ".:/usr/bin:/bin")] {
+        let hatari = False::sound();
+        let mut server = Server::start_in(&hatari.path(""), &[(key, value)]);
+        server.handshake();
+        server.call("start", hatari.request()).unwrap();
+    }
 }

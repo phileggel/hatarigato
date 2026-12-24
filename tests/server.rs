@@ -64,7 +64,7 @@ fn a_message_that_cannot_be_read_is_told_and_the_next_is_answered() {
 
 #[test]
 fn the_program_ends_when_nobody_reads_its_answers() {
-    let mut server = Server::start_read_by(&[], drop);
+    let mut server = Server::start_read_by(".", &[], drop);
     assert!(!server.wait().success());
     assert!(server.stderr().contains("no longer reads"));
 }

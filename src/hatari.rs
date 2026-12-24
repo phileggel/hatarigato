@@ -1,5 +1,6 @@
 //! One Hatari process: started, asked, ended.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
@@ -148,7 +149,7 @@ impl Hatari {
             .try_clone()
             .map_err(|why| format!("no pipe: {why}"))?;
 
-        let mut command = Command::new(&exe);
+        let mut command = Command::new(from_here(Path::new(&exe)));
         command
             .arg("--tos")
             .arg(&tos)
@@ -164,7 +165,8 @@ impl Hatari {
             // Its debugger takes no file name with a space: the session's files are named
             // from here.
             .current_dir(folder.path())
-            .env("XAUTHORITY", xauthority())
+            .env("XAUTHORITY", from_here(&xauthority()))
+            .env("PATH", path_from_here())
             // Named, because SDL left to itself runs with no window and says nothing when
             // the display cannot be opened.
             .env(
@@ -335,7 +337,7 @@ impl Hatari {
     /// there, and it writes over the ROM.
     pub fn holds(&self, address: u32, length: usize, written: bool) -> Result<(), String> {
         let start = u64::from(address);
-        let end = start + length as u64;
+        let end = start.saturating_add(length as u64);
         let within = |held: &Range<u64>| held.start <= start && end <= held.end;
         // The first eight bytes are the ROM's, seen a second time.
         let ram = if written {
@@ -680,6 +682,22 @@ fn has_display() -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// A path that still holds once Hatari has changed folder. A bare name is looked up in
+/// $PATH, and stays as it is.
+fn from_here(file: &Path) -> PathBuf {
+    if file.components().count() > 1 || file.starts_with(".") {
+        path::absolute(file).unwrap_or_else(|_| file.into())
+    } else {
+        file.into()
+    }
+}
+
+fn path_from_here() -> OsString {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let here = env::current_dir().unwrap_or_default();
+    env::join_paths(env::split_paths(&path).map(|entry| here.join(entry))).unwrap_or(path)
 }
 
 fn xauthority() -> PathBuf {
