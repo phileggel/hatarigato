@@ -388,12 +388,11 @@ fn a_machine_other_than_the_one_asked_is_refused() {
 
 #[test]
 fn a_start_that_fails_tells_the_last_words() {
-    let lines = "i=0; while [ $i -lt 5000 ]; do echo line $i; i=$((i+1)); done; echo last; exit 1";
-    let hatari = False::with(SOUND, lines, "exit 0");
+    // Written once the process is gone, by one it left behind.
+    let hatari = False::with(SOUND, "(sleep 0.3; echo last) & exit 1", "exit 0");
     let refused = hatari.server().call("start", hatari.request()).unwrap_err();
-    assert!(
-        refused.starts_with("Hatari did not start: exit code 1"),
-        "{refused}"
+    assert_eq!(
+        refused,
+        "Hatari did not start: exit code 1. The end of its log:\nlast"
     );
-    assert!(refused.ends_with("line 4999\nlast"), "{refused}");
 }
