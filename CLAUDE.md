@@ -63,6 +63,9 @@ and this file and the project's documents hold only what is this project's own.
   finding is settled, the agent squashes it into `main`
   under that title, with the commit's body and nothing of its fixups. The owner reads no
   pull request: the review is what stands between a change and `main`.
+- The `Quality` run of the merge commit is read too, and nothing else is merged before it
+  is green. A red one comes first: its cause is fixed, or a `flaky` issue is filed and
+  fixed.
 - Never force-push, rewrite published history, bypass a hook, tag or publish a version
   without the owner's word. The one exception is the `batch/<date>` tag that ends a batch.
 

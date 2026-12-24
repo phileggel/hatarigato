@@ -29,5 +29,9 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
    settled, squash it into `main` under the commit's title and body:
    `gh pr merge <n> --squash --subject "<title> (#<n>)" --body "<body>"`.
 7. **Close.** One comment on the issue saying what was verified, and move it to Done.
+8. **Read `main`.** Wait for the `Quality` run of the merge commit:
+   `gh run list --branch main --commit <sha>`. The next issue can be started meanwhile,
+   and nothing is merged before that run is green. A red one comes first: its cause is
+   fixed, or a `flaky` issue is filed and fixed.
 
 End with what now works, the gate's numbers, and what is left.
