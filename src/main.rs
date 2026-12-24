@@ -20,7 +20,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use hatari::{Ended, Hatari, Machine, Settings};
+use hatari::{Ended, Hatari, Machine, Registers, Settings};
 
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
@@ -68,6 +68,42 @@ struct Stopped {
     ended: Ended,
     /// The exit code, or the signal that ended it.
     status: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Running,
+    Frozen,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Now {
+    state: State,
+}
+
+/// Refuse unless a session is up, with its machine in the state a tool needs.
+async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String> {
+    let Some(hatari) = session else {
+        return Err("no session is up".into());
+    };
+    if let Some(why) = hatari.died().await {
+        *session = None;
+        return Err(why);
+    }
+    match (hatari.frozen, frozen) {
+        (true, false) => Err("the machine is frozen".into()),
+        (false, true) => Err("the machine is running".into()),
+        _ => Ok(()),
+    }
+}
+
+/// An error from Hatari is the end of the session: none is left for the next call.
+fn over<T>(session: &mut Option<Hatari>, done: Result<T, String>) -> Result<T, String> {
+    if done.is_err() {
+        *session = None;
+    }
+    done
 }
 
 #[tool_router]
@@ -126,6 +162,39 @@ impl Hatarigato {
         }
         let (ended, status) = hatari.end().await?;
         Ok(Json(Stopped { ended, status }))
+    }
+
+    /// Freeze the running machine between two instructions, so that it can be read.
+    #[tool]
+    async fn freeze(&self) -> Result<Json<Now>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, false).await?;
+        let done = session.as_mut().unwrap().freeze().await;
+        over(&mut session, done)?;
+        Ok(Json(Now {
+            state: State::Frozen,
+        }))
+    }
+
+    /// Let the frozen machine run again.
+    #[tool]
+    async fn resume(&self) -> Result<Json<Now>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let done = session.as_mut().unwrap().resume().await;
+        over(&mut session, done)?;
+        Ok(Json(Now {
+            state: State::Running,
+        }))
+    }
+
+    /// Read the registers of the frozen machine.
+    #[tool]
+    async fn registers(&self) -> Result<Json<Registers>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let done = session.as_mut().unwrap().registers().await;
+        over(&mut session, done).map(Json)
     }
 }
 

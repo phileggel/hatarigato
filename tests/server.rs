@@ -21,7 +21,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
         .iter()
         .map(|t| &t["name"])
         .collect();
-    assert_eq!(names, ["start", "stop"]);
+    assert_eq!(names, ["freeze", "registers", "resume", "start", "stop"]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The session against a real Hatari. Run by name, with a ROM image:
 //!
-//!     TOS=/path/to/etos192us.img xvfb-run -a cargo test --test live -- --ignored
+//!     TOS=/path/to/etos192us.img xvfb-run -a cargo test -- --ignored
 
 mod common;
 
@@ -94,4 +94,37 @@ fn what_hatari_would_not_take_as_asked_is_refused() {
         assert!(!refused.contains("hatarigato-"), "{refused}");
     }
     assert!(children(server.child.id()).is_empty());
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn the_frozen_machine_does_not_move_and_the_resumed_one_does() {
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    // EmuTOS waits at its desktop, in a loop that reads the time.
+    std::thread::sleep(Duration::from_secs(2));
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        server.call("freeze", json!({})).unwrap();
+        for _ in 0..2 {
+            seen.push(server.call("registers", json!({})).unwrap());
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        server.call("resume", json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_ne!(seen[1], seen[2]);
+    assert_eq!(seen[2], seen[3]);
+    // The ROM of this image is at 0xfc0000, and the machine runs in it.
+    let pc = seen[0]["pc"].as_str().unwrap();
+    assert!(pc.starts_with("0x00fc"), "{pc}");
+
+    for _ in 0..100 {
+        server.call("freeze", json!({})).unwrap();
+        server.call("registers", json!({})).unwrap();
+        server.call("resume", json!({})).unwrap();
+    }
+    server.call("freeze", json!({})).unwrap();
+    let stopped = server.call("stop", json!({})).unwrap();
+    assert_eq!(stopped, json!({"ended": "quit", "status": "exit code 0"}));
 }

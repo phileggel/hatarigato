@@ -43,7 +43,7 @@ and this file and the project's documents hold only what is this project's own.
 - The Python driver is what the Rust server is ported from. A change that ports a part of
   it removes that part.
 - A change to the driver or to a tool is also run on a real Hatari:
-  `TOS=<image> xvfb-run -a cargo test --test live -- --ignored`.
+  `TOS=<image> xvfb-run -a cargo test -- --ignored`.
 - Every change, once committed and before it is pushed, gets one `/code-review medium`:
   code, a script or a document. Each finding is reproduced, by a test seen red where one
   can hold it, then fixed, or declined by the owner. One that cannot be reproduced is told

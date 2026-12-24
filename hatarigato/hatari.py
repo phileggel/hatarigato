@@ -155,26 +155,6 @@ class Emulator:
     def stateload(self, path):
         self.debug("stateload %s" % path)
 
-    def pc(self):
-        """The program counter, read from the debugger's register dump. The
-        only reliable way to tell whether a program is really running: probing
-        RAM cannot distinguish loaded from executing, and reading the screen
-        gives false positives on any frame that happens to match."""
-        import re
-        import time
-        before = self.log.stat().st_size
-        self.debug("r")
-        for _ in range(40):
-            time.sleep(0.1)
-            text = self.log.read_text(errors="replace")[before:]
-            found = re.findall(r"Next PC:\s*([0-9a-f]+)", text)
-            if found:
-                return int(found[-1], 16)
-        raise RuntimeError("the debugger did not report a PC")
-
-    def running_in(self, start, end):
-        return start <= self.pc() < end
-
     def symbols(self, path, text=None, data=None, bss=None):
         """Load a symbol file so `disasm` and `trace cpu_symbols` name routines.
 
