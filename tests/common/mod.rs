@@ -72,6 +72,11 @@ impl Server {
 
     pub fn request(&mut self, id: u32, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.answer(id)
+    }
+
+    /// The next answer, which is the one to this request.
+    pub fn answer(&mut self, id: u32) -> Value {
         let line = self
             .lines
             .as_ref()

@@ -137,6 +137,7 @@ struct ScriptRequest {
 
 #[derive(Serialize, JsonSchema)]
 struct Returned {
+    /// What the script returned. An empty table is a list.
     returned: serde_json::Value,
 }
 
@@ -337,7 +338,8 @@ impl Hatarigato {
     /// It has the `string`, `table` and `math` libraries, without `math.random`, and neither
     /// files nor `print`, `pcall` or `setmetatable`. The first call that is refused ends it. One
     /// that takes too long, too much memory, more than 10000 calls or 65535 frames is stopped,
-    /// and what it did to the machine stays.
+    /// and what it did to the machine stays. It returns at most 1 MiB, and no table or function
+    /// where a text is needed.
     #[tool]
     async fn script(
         &self,

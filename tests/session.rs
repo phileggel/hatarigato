@@ -1123,6 +1123,39 @@ fn a_script_that_fails_says_at_which_line_and_why() {
             "\nrun_until('pc = 0\\nquit', 1)",
             "script:2: the condition holds '\\n'",
         ),
+        (
+            "\nwrite_memory(0x70000, 0x4e71)",
+            "script:2: write_memory takes a string of bytes, and this is of type integer",
+        ),
+        ("\nreturn tostring({})", "script:2: a table has no text"),
+        (
+            "\nreturn ('%s'):format(freeze)",
+            "script:2: a function has no text",
+        ),
+        (
+            "\nreturn ('%5p'):format('a')",
+            "script:2: %p gives an address of this process",
+        ),
+        ("\nerror({})", "script:2: a table has no text"),
+        ("\nassert(nil, {})", "script:2: a table has no text"),
+        ("\nassert(1 == 2)", "script:2: assertion failed!"),
+        ("\nassert(false, 'mine')", "script:2: mine"),
+        (
+            "\npairs({[{}] = 1})",
+            "script:2: pairs has no order for a key that is a table",
+        ),
+        (
+            "return {a = freeze, b = 0/0, c = '\\xff', d = freeze}",
+            "script:1: the script returns a function",
+        ),
+        (
+            "return {b = freeze, a = 0/0, c = '\\xff', d = freeze}",
+            "script:1: the script returns a number that",
+        ),
+        (
+            "return ('\\1'):rep(400000)",
+            "script:1: the script returns more than 1048576 characters",
+        ),
     ] {
         let run = json!({ "script": text });
         let refused = server.call("script", run.clone()).unwrap_err();
@@ -1185,15 +1218,15 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
 
 #[test]
 fn a_script_runs_the_machine_for_so_many_frames_and_no_more() {
-    let far = "hit() { frame=$((${frame:-100} + 40000)); echo '2. CPU breakpoint condition(s) matched 1 times.'; }";
+    let far = "hit() { frame=$((${frame:-100} + 25000)); echo '2. CPU breakpoint condition(s) matched 1 times.'; }";
     let hatari = False::with(SOUND, far, "exit 0");
     let mut server = frozen(&hatari);
-    let twice = "return {run_until('pc = 0', 40000), run_until('pc = 0', 40000)}";
+    let twice = "return {run_until('pc = 0', 25000), run_until('pc = 0', 25000)}";
     let done = server.call("script", json!({ "script": twice })).unwrap();
     assert_eq!(done["returned"], json!([false, false]));
-    let ever = json!({"script": "while true do run_until('pc = 0', 40000) end"});
+    let ever = json!({"script": "while true do run_until('pc = 0', 25000) end"});
     let refused = server.call("script", ever).unwrap_err();
-    let why = "script:1: the script runs for more than 65535 frames\nThe machine is frozen.";
+    let why = "script:1: the script asks for more than 65535 frames\nThe machine is frozen.";
     assert_eq!(refused, why);
 }
 
@@ -1253,4 +1286,35 @@ fn a_hatari_that_falls_during_a_script_is_told_as_such() {
     assert!(!refused.contains("The machine is"), "{refused}");
     let refused = server.call("registers", json!({})).unwrap_err();
     assert_eq!(refused, "no session is up");
+}
+
+#[test]
+fn a_script_gives_a_number_as_it_is() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let text = "local t = {} for i = 1, 200 do t[i] = 1 / i end return t";
+    let done = server.call("script", json!({ "script": text })).unwrap();
+    for (n, one) in done["returned"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(one.to_string().parse(), Ok(1.0 / (n + 1) as f64));
+    }
+    let same = "return tostring(1) .. tostring(nil) .. ('%d%%p%s'):format(2, true)";
+    let done = server.call("script", json!({ "script": same })).unwrap();
+    assert_eq!(done["returned"], "1nil2%ptrue");
+}
+
+#[test]
+fn a_hatari_that_falls_while_a_script_computes_is_not_told_as_running() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let pid = children(server.child.id())[0];
+    let call = json!({"name": "script", "arguments": {"script": "resume() while true do end"}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(500));
+    unsafe { libc::kill(pid as i32, libc::SIGSEGV) };
+    let answer = server.answer(7);
+    let refused = answer["content"][0]["text"].as_str().unwrap();
+    assert!(
+        refused.starts_with("script:1: the script takes too long\nHatari ended on its own"),
+        "{refused}"
+    );
 }

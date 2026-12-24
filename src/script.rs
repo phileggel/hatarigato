@@ -2,7 +2,8 @@
 //! it does, and which reaches the session through this one alone: one line of JSON for each
 //! call, one for its answer.
 
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, Write};
 use std::process::{Stdio, exit};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -11,8 +12,8 @@ use std::time::Duration;
 use mlua::chunk::ChunkMode;
 use mlua::debug::DebugEvent;
 use mlua::{
-    Error, FromLuaMulti, HookTriggers, IntoLuaMulti, Lua, LuaOptions, LuaString, MultiValue,
-    StdLib, Table, Value as LuaValue, VmState,
+    Error, FromLuaMulti, Function, HookTriggers, IntoLua, IntoLuaMulti, Lua, LuaOptions,
+    MultiValue, StdLib, Table, Value as LuaValue, VmState,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -31,7 +32,7 @@ pub const ARGUMENT: &str = "--script";
 const INSTRUCTIONS: usize = 20_000_000;
 const PROCESSOR: Duration = Duration::from_secs(10);
 const MEMORY: usize = 64 << 20;
-const ANSWER: usize = 16 << 20;
+const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
 
@@ -76,12 +77,15 @@ pub async fn run(
             let line = format!("{answer}\n");
             let line = tokio::select! {
                 line = async {
-                    told.write_all(line.as_bytes()).await?;
-                    said.next_line().await
+                    // Stopped during a call, the script does not read its answer, and has said why.
+                    let answered = told.write_all(line.as_bytes()).await;
+                    match said.next_line().await? {
+                        Some(line) => Ok(line),
+                        None => Err(answered.err().unwrap_or(ErrorKind::UnexpectedEof.into())),
+                    }
                 } => line.map_err(broken)?,
                 () = context.ct.cancelled() => return Err("cancelled".into()),
             };
-            let line = line.ok_or("the script's process ended before the script")?;
             let call = match serde_json::from_str(&line).map_err(|why| why.to_string())? {
                 Said::Returned(value) => return Ok(value),
                 Said::Failed(why) => return Err(why),
@@ -101,10 +105,18 @@ pub async fn run(
     }
     .await;
     let _ = child.kill().await;
-    done.map_err(|why| match session {
-        Some(hatari) if hatari.frozen => format!("{why}\nThe machine is frozen."),
-        Some(_) => format!("{why}\nThe machine is running."),
-        None => why,
+    let why = match done {
+        Ok(value) => return Ok(value),
+        Err(why) => why,
+    };
+    // One that a call lost is told already. Another can have ended since the last call.
+    if session.is_none() {
+        return Err(why);
+    }
+    Err(match up(session).await {
+        Err(gone) => format!("{why}\n{gone}"),
+        Ok(()) if session.as_ref().unwrap().frozen => format!("{why}\nThe machine is frozen."),
+        Ok(()) => format!("{why}\nThe machine is running."),
     })
 }
 
@@ -123,8 +135,8 @@ async fn call_on(
             Said::Registers => json!(hatari.registers().await?),
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
-                if *frames >= FRAMES {
-                    return Err(format!("the script runs for more than {FRAMES} frames"));
+                if *frames + u64::from(most) > FRAMES {
+                    return Err(format!("the script asks for more than {FRAMES} frames"));
                 }
                 let from = hatari.frame().await?;
                 let met = run_until(hatari, &condition, most, context).await?;
@@ -244,7 +256,39 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
     let math: Table = globals.get("math")?;
     math.set("random", LuaValue::Nil)?;
     math.set("randomseed", LuaValue::Nil)?;
-    globals.set("pairs", lua.create_function(pairs)?)?;
+    give(&lua, "pairs", pairs)?;
+    // Lua gives a table or a function as its address, which is another one in each process.
+    let tostring: Function = globals.get("tostring")?;
+    give(&lua, "tostring", move |_, value: LuaValue| {
+        has_text(&value)?;
+        tostring.call::<LuaValue>(value)
+    })?;
+    let string: Table = globals.get("string")?;
+    let format: Function = string.get("format")?;
+    let format = lua.create_function(move |_, given: MultiValue| {
+        given.iter().try_for_each(has_text)?;
+        if let Some(LuaValue::String(form)) = given.front()
+            && gives_address(&form.as_bytes())
+        {
+            return Err(Error::runtime("%p gives an address of this process"));
+        }
+        format.call::<LuaValue>(given)
+    })?;
+    string.set("format", format)?;
+    give(&lua, "error", |lua, why: LuaValue| {
+        raise(lua, why).map(drop)
+    })?;
+    give(&lua, "assert", |lua, given: MultiValue| {
+        let mut all = given.iter();
+        match all.next() {
+            Some(LuaValue::Nil | LuaValue::Boolean(false)) | None => {
+                let why = all.next().cloned();
+                let why = why.map_or_else(|| "assertion failed!".into_lua(lua), Ok)?;
+                raise(lua, why)
+            }
+            Some(_) => Ok(given),
+        }
+    })?;
 
     give(&lua, "freeze", |_, ()| ask(Said::Freeze).map(drop))?;
     give(&lua, "resume", |_, ()| ask(Said::Resume).map(drop))?;
@@ -259,13 +303,16 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
             .and_then(|held| bytes(held).map_err(|_| "no bytes"));
         lua.create_string(held.map_err(Error::runtime)?)
     })?;
-    give(
-        &lua,
-        "write_memory",
-        |_, (address, held): (_, LuaString)| {
-            ask(Said::WriteMemory(address, hex(&held.as_bytes()))).map(drop)
-        },
-    )?;
+    give(&lua, "write_memory", |_, (address, held): (_, LuaValue)| {
+        // Lua would make a text of a number: its digits, and not its bytes.
+        let LuaValue::String(held) = held else {
+            return Err(Error::runtime(format!(
+                "write_memory takes a string of bytes, and this is of type {}",
+                held.type_name()
+            )));
+        };
+        ask(Said::WriteMemory(address, hex(&held.as_bytes()))).map(drop)
+    })?;
     give(&lua, "registers", |lua, ()| {
         let told = ask(Said::Registers)?;
         let registers = lua.create_table()?;
@@ -325,7 +372,10 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
     if returned.next().is_some() {
         return Err(Error::runtime("the script returns more than one value"));
     }
-    json_of(&value, &mut ANSWER.clone(), 0).map_err(Error::runtime)
+    let value = json_of(&value, &mut ANSWER.clone(), 0).map_err(Error::runtime)?;
+    // A character can take six in JSON.
+    takes(&mut ANSWER.clone(), value.to_string().len()).map_err(Error::runtime)?;
+    Ok(value)
 }
 
 /// Give the script a function.
@@ -349,14 +399,58 @@ fn number(told: &Value) -> mlua::Result<u32> {
     crate::address(told).map_err(Error::runtime)
 }
 
+/// End the script with a reason of its own.
+fn raise(lua: &Lua, why: LuaValue) -> mlua::Result<MultiValue> {
+    has_text(&why)?;
+    let text = lua.coerce_string(why)?;
+    let text = text.map_or("nil".into(), |text| text.to_string_lossy());
+    Err(Error::runtime(text))
+}
+
+/// Refuse a value that Lua can only give as an address.
+fn has_text(value: &LuaValue) -> mlua::Result<()> {
+    match value {
+        LuaValue::Nil
+        | LuaValue::Boolean(_)
+        | LuaValue::Integer(_)
+        | LuaValue::Number(_)
+        | LuaValue::String(_) => Ok(()),
+        other => Err(Error::runtime(format!(
+            "a {} has no text",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Whether a form for `string.format` holds a `%p`.
+fn gives_address(form: &[u8]) -> bool {
+    let mut left = form.iter();
+    while left.any(|b| *b == b'%') {
+        if left.find(|b| !b"-+ #.0123456789".contains(b)) == Some(&b'p') {
+            return true;
+        }
+    }
+    false
+}
+
 /// `pairs`, in the order of the keys: Lua's own is another one in each process.
-fn pairs(lua: &Lua, table: Table) -> mlua::Result<mlua::Function> {
+fn pairs(lua: &Lua, table: Table) -> mlua::Result<Function> {
     let mut keys = Vec::new();
     for pair in table.pairs::<LuaValue, LuaValue>() {
-        keys.push(pair?.0);
+        let (key, _) = pair?;
+        if !matches!(
+            key,
+            LuaValue::Boolean(_) | LuaValue::Integer(_) | LuaValue::Number(_) | LuaValue::String(_)
+        ) {
+            let kind = key.type_name();
+            let why = format!("pairs has no order for a key that is a {kind}");
+            return Err(Error::runtime(why));
+        }
+        keys.push(key);
     }
     keys.sort_by(|a, b| match (a, b) {
         (LuaValue::String(a), LuaValue::String(b)) => a.as_bytes().cmp(&b.as_bytes()),
+        (LuaValue::Boolean(a), LuaValue::Boolean(b)) => a.cmp(b),
         (LuaValue::Integer(a), LuaValue::Integer(b)) => a.cmp(b),
         (LuaValue::Number(a), LuaValue::Number(b)) => a.total_cmp(b),
         (a, b) => a.type_name().cmp(b.type_name()),
@@ -373,15 +467,16 @@ fn pairs(lua: &Lua, table: Table) -> mlua::Result<mlua::Function> {
     })
 }
 
+/// Count what is returned, before it is made: a table that holds itself many times is small.
+fn takes(left: &mut usize, size: usize) -> Result<(), String> {
+    let more = || format!("the script returns more than {ANSWER} characters");
+    *left = left.checked_sub(size + 1).ok_or_else(more)?;
+    Ok(())
+}
+
 /// A value of the script as JSON, or why it has no exact form there.
 fn json_of(value: &LuaValue, left: &mut usize, depth: u32) -> Result<Value, String> {
-    let mut takes = |size: usize| {
-        *left = left
-            .checked_sub(size + 1)
-            .ok_or("the script returns too much")?;
-        Ok::<_, String>(())
-    };
-    takes(0)?;
+    takes(left, 0)?;
     if depth > 50 {
         return Err("the script returns tables in one another without an end".into());
     }
@@ -392,40 +487,48 @@ fn json_of(value: &LuaValue, left: &mut usize, depth: u32) -> Result<Value, Stri
         LuaValue::Number(n) if n.is_finite() => json!(n),
         LuaValue::Number(_) => return Err("the script returns a number that is not finite".into()),
         LuaValue::String(text) => {
-            takes(text.as_bytes().len())?;
+            takes(left, text.as_bytes().len())?;
             let text = text.to_str();
             json!(*text.map_err(|_| "the script returns bytes that are no text")?)
         }
         LuaValue::Table(table) => {
             let length = table.raw_len();
-            let (mut list, mut named) = (Vec::new(), Map::new());
-            for n in 1..=length {
-                let value = table.raw_get(n).map_err(|why| why.to_string())?;
-                list.push(json_of(&value, left, depth + 1)?);
-            }
-            let mut keys = 0;
+            let (mut keys, mut names) = (0, BTreeMap::new());
             for pair in table.pairs::<LuaValue, LuaValue>() {
                 let (key, value) = pair.map_err(|why| why.to_string())?;
                 keys += 1;
-                if length == 0
-                    && let LuaValue::String(_) = &key
-                    && let Value::String(key) = json_of(&key, left, depth)?
+                if let LuaValue::String(key) = &key
+                    && let Ok(key) = key.to_str()
                 {
-                    named.insert(key, json_of(&value, left, depth + 1)?);
+                    names.insert(key.to_owned(), value);
                 }
             }
-            if keys != list.len() + named.len() {
+            // In the order of the names, so that what is refused first is the same each time.
+            if length == 0 && names.len() == keys {
+                let mut named = Map::new();
+                for (name, value) in names {
+                    takes(left, name.len())?;
+                    named.insert(name, json_of(&value, left, depth + 1)?);
+                }
+                return Ok(if named.is_empty() {
+                    json!([])
+                } else {
+                    json!(named)
+                });
+            }
+            if length != keys {
                 return Err(
                     "the script returns a table that is neither a list nor has only \
                             names for keys"
                         .into(),
                 );
             }
-            if named.is_empty() {
-                json!(list)
-            } else {
-                json!(named)
+            let mut list = Vec::new();
+            for n in 1..=length {
+                let value = table.raw_get(n).map_err(|why| why.to_string())?;
+                list.push(json_of(&value, left, depth + 1)?);
             }
+            json!(list)
         }
         other => return Err(format!("the script returns a {}", other.type_name())),
     })
