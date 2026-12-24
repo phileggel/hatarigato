@@ -16,7 +16,7 @@ still ends as a script or a test in the project that needed it.
 | Group | Tools |
 |---|---|
 | Session | start, with a floppy image; stop; freeze; resume |
-| Machine | read and write memory; registers; run to a breakpoint; press a key |
+| Machine | read and write memory; registers; how the hardware is set, on an ST or a Mega ST; run to a breakpoint; press a key |
 | State | save; load |
 | Screen | an exact capture, rebuilt from video memory |
 
