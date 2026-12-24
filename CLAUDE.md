@@ -54,8 +54,9 @@ and this file and the project's documents hold only what is this project's own.
 ## Backlog
 
 GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready** may
-enter a batch, **Queued** is the batch the owner approved and is taken from the top, then
-**In progress**, **In review** and **Done**. A feature or a bug says its *Done when*.
+enter a batch once labelled and sized, **Queued** is the batch the owner approved and is
+taken from the top, then **In progress**, **In review** and **Done**. A feature or a bug
+says its *Done when*.
 Issues are public, whatever the board is. `/next-issue` takes one from Queued to closed.
 
 `README.md` changes only when the target does, never to report progress: what is built and
