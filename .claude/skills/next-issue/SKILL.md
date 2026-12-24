@@ -25,13 +25,14 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
    the driver or a tool, also that live run: the command, with `TOS=<image>` and never the
    image's path, the counts of tests passed and failed, and the commit. A later push
    brings the body up to date, with a new live run. Move the issue to In review. Once
-   `Quality` is green, the live run of the last commit has no failure and every finding is
-   settled, squash it into `main` under the commit's title and body:
+   `Quality` is green, on the pull request and on the head of `main` (except for what repairs it), the live run of the
+   last commit has no failure and every finding is settled, squash it into `main` under the commit's title and body:
    `gh pr merge <n> --squash --subject "<title> (#<n>)" --body "<body>"`.
 7. **Close.** One comment on the issue saying what was verified, and move it to Done.
-8. **Read `main`.** Wait for the `Quality` run of the merge commit:
-   `gh run list --branch main --commit <sha>`. The next issue can be started meanwhile,
-   and nothing is merged before that run is green. A red one comes first: its cause is
-   fixed, or a `flaky` issue is filed and fixed.
+8. **Read `main`.** Wait for the `Quality` run of the merge commit, by its full hash:
+   `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`, then
+   `gh run list --branch main --commit <hash> --json databaseId`, asked again while it is
+   empty, then `gh run watch <id> --exit-status`. The next issue can be started meanwhile.
+   A red run comes first: its cause is fixed, or a `flaky` issue is filed and fixed.
 
 End with what now works, the gate's numbers, and what is left.
