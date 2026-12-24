@@ -48,7 +48,7 @@ Then name it to the agent. For Claude Code:
 ## See also
 
 [ShirazMCP](https://github.com/shazz/ShirazMCP) (MIT) also drives Hatari for an agent, in
-Rust, with a wider scope. Code taken from it carries its licence notice.
+Rust, with a wider scope.
 
 ## Licence
 
