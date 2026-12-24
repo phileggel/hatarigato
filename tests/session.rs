@@ -37,11 +37,34 @@ for word; do
     before=$word
 done
 quit() {{ {on_quit}; }}
+value() {{ printf '= %%1 (bin), #%d (dec), $%x (hex)\n' "$1" "$1"; }}
+registers() {{
+    echo "  D0 00000001   D1 00000002   D2 00000003   D3 00000004 "
+    echo "  D4 00000005   D5 00000006   D6 00000007   D7 FFFFFFFF "
+    echo "  A0 00000011   A1 00000012   A2 00000013   A3 00000014 "
+    echo "  A4 00000015   A5 00000016   A6 00000017   A7 00000018 "
+    echo "USP  00007D22 ISP  0000689E "
+    echo "SR=2308 T=00 S=1 M=0 X=0 N=1 Z=0 V=0 C=0 IM=3 STP=0"
+    echo "00fc62bc 0801 0005                btst.l #\$0005,d1"
+    echo "Next PC: 00fc62c0"
+}}
+# The debugger, on stdin, until the machine is let go.
+debugger() {{
+    while read -r word what; do
+        case $word in
+            e) if [ "$what" = pc ]; then value 0xfc62bc; else value "$what"; fi ;;
+            r) registers ;;
+            c) return ;;
+            quit) quit ;;
+        esac
+    done
+}}
 mkfifo "$fifo"
 exec 3<>"$fifo"
 {first}
 while read -r _ word value <&3; do
-    [ "$word" = e ] && echo "= #$value (dec)"
+    [ "$word" = e ] && value "$value"
+    [ "$word" = b ] && {{ echo "1. CPU breakpoint condition(s) matched 1 times."; debugger; }}
     [ "$word" = quit ] && quit
 done
 "#
@@ -395,4 +418,136 @@ fn a_start_that_fails_tells_the_last_words() {
         refused,
         "Hatari did not start: exit code 1. The end of its log:\nlast"
     );
+}
+
+#[test]
+fn the_machine_is_read_only_while_frozen() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    let mut call = |tool| server.call(tool, json!({}));
+    for tool in ["freeze", "resume", "registers"] {
+        assert_eq!(call(tool).unwrap_err(), "no session is up");
+    }
+    drop(call);
+    server.call("start", hatari.request()).unwrap();
+    let mut call = |tool| server.call(tool, json!({}));
+    for _ in 0..2 {
+        for tool in ["resume", "registers"] {
+            assert_eq!(call(tool).unwrap_err(), "the machine is running");
+        }
+        assert_eq!(call("freeze").unwrap(), json!({"state": "frozen"}));
+        assert_eq!(call("freeze").unwrap_err(), "the machine is frozen");
+        let registers = json!({
+            "d": ["0x00000001", "0x00000002", "0x00000003", "0x00000004",
+                  "0x00000005", "0x00000006", "0x00000007", "0xffffffff"],
+            "a": ["0x00000011", "0x00000012", "0x00000013", "0x00000014",
+                  "0x00000015", "0x00000016", "0x00000017", "0x00000018"],
+            "pc": "0x00fc62bc",
+            "sr": "0x2308",
+        });
+        assert_eq!(call("registers").unwrap(), registers);
+        assert_eq!(call("resume").unwrap(), json!({"state": "running"}));
+    }
+    call("freeze").unwrap();
+    assert_eq!(
+        call("stop").unwrap(),
+        json!({"ended": "quit", "status": "exit code 0"})
+    );
+}
+
+#[test]
+fn a_slow_answer_is_waited_for_and_not_taken_for_the_next() {
+    // The first dump comes late, and is not the same as the second.
+    let slow = r#"
+count=0
+registers() {
+    count=$((count + 1))
+    [ $count = 1 ] && sleep 1
+    for n in 0 1 2 3 4 5 6 7; do echo "D$n $count A$n $count"; done
+    echo "SR=2300"
+}"#;
+    let hatari = False::with(SOUND, slow, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    for count in 1..=3 {
+        let registers = server.call("registers", json!({})).unwrap();
+        assert_eq!(registers["d"][0], format!("0x0000000{count}"));
+    }
+}
+
+#[test]
+fn a_debugger_that_says_nothing_or_nonsense_ends_the_session() {
+    for (debugger, said) in [
+        (
+            "debugger() { sleep 60; }",
+            "Hatari does not answer. The session is ended",
+        ),
+        (
+            "registers() { echo 'D0 00000001 SR=2300'; }",
+            "the registers cannot be read in:\n",
+        ),
+    ] {
+        let hatari = False::with(SOUND, debugger, "exit 0");
+        let mut server = hatari.server();
+        server.call("start", hatari.request()).unwrap();
+        let pid = children(server.child.id())[0];
+        let refused = match server.call("freeze", json!({})) {
+            Ok(_) => server.call("registers", json!({})).unwrap_err(),
+            Err(why) => why,
+        };
+        assert!(refused.starts_with(said), "{refused}");
+        assert!(gone(pid));
+        let next = server.call("registers", json!({})).unwrap_err();
+        assert_eq!(next, "no session is up");
+    }
+}
+
+#[test]
+fn a_hatari_that_falls_while_asked_is_told() {
+    let hatari = False::with(SOUND, "registers() { kill -SEGV $$; }", "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    let fell = server.call("registers", json!({})).unwrap_err();
+    assert!(
+        fell.starts_with("Hatari ended on its own: signal 11"),
+        "{fell}"
+    );
+}
+
+#[test]
+fn an_answer_cut_in_two_is_read_whole() {
+    let halves = r#"
+value() {
+    printf '= %%1 (bin), #%d (dec)' "$1"; sleep 0.05
+    printf ', $%x (hex)\n' "$1"
+}"#;
+    let hatari = False::with(SOUND, halves, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    let registers = server.call("registers", json!({})).unwrap();
+    assert_eq!(registers["pc"], "0x00fc62bc");
+}
+
+#[test]
+fn a_debugger_opened_by_hand_is_not_taken_for_a_freeze() {
+    // It opens once the machine runs, and leaves the fifo unread.
+    let by_hand = r#"
+value() {
+    printf '= %%1 (bin), #%d (dec), $%x (hex)\n' "$1" "$1"
+    [ -z "$opened" ] && { opened=1; debugger; }
+}"#;
+    let hatari = False::with(SOUND, by_hand, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    for _ in 0..2 {
+        server.call("freeze", json!({})).unwrap();
+        server.call("registers", json!({})).unwrap();
+        assert_eq!(
+            server.call("resume", json!({})).unwrap(),
+            json!({"state": "running"})
+        );
+    }
 }

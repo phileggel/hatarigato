@@ -14,7 +14,7 @@ use std::{env, path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Notify;
@@ -51,6 +51,9 @@ pub enum Machine {
     Falcon,
 }
 
+/// What Hatari writes when a breakpoint opens its debugger.
+const MATCHED: &str = "CPU breakpoint condition(s) matched";
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -74,21 +77,48 @@ pub enum Ended {
 /// What Hatari has written so far, on stdout and stderr alike, in the order it did.
 #[derive(Default)]
 struct Output {
-    text: Mutex<String>,
+    kept: Mutex<Kept>,
     more: Notify,
+}
+
+#[derive(Default)]
+struct Kept {
+    text: String,
+    /// How much was written before `text`, and let go.
+    dropped: usize,
+}
+
+/// Why no answer came.
+enum Silence {
+    Ended(ExitStatus),
+    /// It is there, and does not answer.
+    Mute,
+}
+
+/// The registers of the 68000, in hexadecimal.
+#[derive(Serialize, JsonSchema)]
+pub struct Registers {
+    /// D0 to D7.
+    d: Vec<String>,
+    /// A0 to A7. A7 is the stack pointer in use.
+    a: Vec<String>,
+    /// The address of the next instruction to run.
+    pc: String,
+    /// The status register.
+    sr: String,
 }
 
 pub struct Hatari {
     child: Child,
-    /// Held open: a Hatari whose stdin is closed can no longer be asked anything once its
-    /// debugger is up.
-    _stdin: ChildStdin,
+    /// Where its debugger reads, once the machine is frozen.
+    stdin: ChildStdin,
     output: Arc<Output>,
     /// Ends once Hatari can write nothing more.
     collected: JoinHandle<()>,
     fifo: PathBuf,
     folder: TempDir,
     pub version: String,
+    pub frozen: bool,
     marker: u32,
 }
 
@@ -156,13 +186,14 @@ impl Hatari {
             .map_err(|why| format!("no pipe: {why}"))?;
         let collected = tokio::spawn(collect(reader, output.clone()));
         let mut hatari = Hatari {
-            _stdin: child.stdin.take().expect("stdin is piped"),
+            stdin: child.stdin.take().expect("stdin is piped"),
             child,
             output,
             collected,
             fifo,
             folder,
             version,
+            frozen: false,
             marker: 0,
         };
         if let Err(why) = hatari.ready(settings.floppy.is_some()).await {
@@ -175,9 +206,8 @@ impl Hatari {
 
     /// Wait until the machine runs: Hatari answers a command only from inside its loop.
     async fn ready(&mut self, floppy: bool) -> Result<(), String> {
-        self.marker += 1;
-        let marker = 1_000_000 + self.marker;
-        let answer = format!("#{marker} (dec)");
+        let marker = self.marker();
+        let from = self.output.end();
         let answered = async {
             while !self.send(&format!("hatari-debug e {marker}"))? {
                 if let Ok(Some(status)) = self.child.try_wait() {
@@ -185,18 +215,12 @@ impl Hatari {
                 }
                 sleep(Duration::from_millis(10)).await;
             }
-            loop {
-                let more = self.output.more.notified();
-                if self.output.text.lock().unwrap().contains(&answer) {
-                    return Ok(());
+            match self.answer(from, marker).await {
+                Ok(_) => Ok(()),
+                Err(Silence::Ended(status)) => {
+                    Err(format!("Hatari did not start: {}", told(status)))
                 }
-                tokio::select! {
-                    _ = more => {}
-                    status = self.child.wait() => {
-                        let status = status.map_err(|why| why.to_string())?;
-                        return Err(format!("Hatari did not start: {}", told(status)));
-                    }
-                }
+                Err(Silence::Mute) => Err("Hatari does not answer".into()),
             }
         };
         timeout(ANSWER, answered)
@@ -209,7 +233,7 @@ impl Hatari {
                         name Hatari itself, or a script that ends in `exec`"
                 .into());
         }
-        let output = self.output.text.lock().unwrap();
+        let output = &self.output.kept.lock().unwrap().text;
         if CHANGED.iter().any(|sign| output.contains(sign)) {
             return Err("Hatari did not take the machine or its memory as asked".into());
         }
@@ -218,6 +242,123 @@ impl Hatari {
             return Err("Hatari did not take the floppy image".into());
         }
         Ok(())
+    }
+
+    /// A number never used before in this session. The debugger, asked its value, writes it
+    /// in a form nothing else takes: what comes before is the answer to what was asked.
+    fn marker(&mut self) -> u32 {
+        self.marker += 1;
+        1_000_000 + self.marker
+    }
+
+    /// What Hatari wrote from a point on, once it has written the value of the marker.
+    async fn answer(&mut self, from: usize, marker: u32) -> Result<String, Silence> {
+        // To the end of the line: its tail would open the answer to the next command.
+        let value = format!("#{marker} (dec), ${marker:x} (hex)\n");
+        let waited = async {
+            loop {
+                let more = self.output.more.notified();
+                let text = self.output.since(from);
+                if text.contains(&value) {
+                    return Ok(text);
+                }
+                tokio::select! {
+                    _ = more => {}
+                    status = self.child.wait() => {
+                        return Err(status.map_or(Silence::Mute, Silence::Ended));
+                    }
+                }
+            }
+        };
+        timeout(ANSWER, waited).await.unwrap_or(Err(Silence::Mute))
+    }
+
+    /// Stop the machine between two instructions. An error, here and below, is a session
+    /// that is over: the state of a Hatari that does not answer cannot be known.
+    pub async fn freeze(&mut self) -> Result<(), String> {
+        let from = self.output.end();
+        // A condition that always holds: the debugger opens at the next instruction, and
+        // only then reads its stdin.
+        let mut asked = self.send("hatari-debug b pc > 0 :once") == Ok(true);
+        for _ in 0..2 {
+            let marker = self.marker();
+            asked = asked && self.write(&format!("e {marker}")).await;
+            let told = self.answered(asked, from, marker).await?;
+            if told.contains(MATCHED) {
+                self.frozen = true;
+                return Ok(());
+            }
+            // The debugger was already open, by hand from the window, and the breakpoint is
+            // still to be read: let go of that one.
+            asked = self.write("c").await;
+        }
+        Err(self.lost("Hatari does not stop where asked").await)
+    }
+
+    /// Let the frozen machine run again.
+    pub async fn resume(&mut self) -> Result<(), String> {
+        let marker = self.marker();
+        let from = self.output.end();
+        // The fifo is read by the running machine alone: its answer says that it runs.
+        let asked =
+            self.write("c").await && self.send(&format!("hatari-debug e {marker}")) == Ok(true);
+        self.answered(asked, from, marker).await?;
+        self.frozen = false;
+        Ok(())
+    }
+
+    /// The registers of the frozen machine.
+    pub async fn registers(&mut self) -> Result<Registers, String> {
+        let told = self.ask("r").await?;
+        // `r` gives the address of the instruction after the next one.
+        let pc = self.ask("e pc").await?;
+        match registers(&told, &pc) {
+            Some(registers) => Ok(registers),
+            None => {
+                let why = format!("the registers cannot be read in:\n{told}{pc}");
+                Err(self.lost(&why).await)
+            }
+        }
+    }
+
+    /// What the debugger of the frozen machine answers to one command.
+    async fn ask(&mut self, command: &str) -> Result<String, String> {
+        let marker = self.marker();
+        let from = self.output.end();
+        let asked = self.write(&format!("{command}\ne {marker}")).await;
+        self.answered(asked, from, marker).await
+    }
+
+    async fn answered(&mut self, asked: bool, from: usize, marker: u32) -> Result<String, String> {
+        // One that could not be asked may just have ended: then it is told as such.
+        let silence = if asked {
+            match self.answer(from, marker).await {
+                Ok(text) => return Ok(text),
+                Err(silence) => silence,
+            }
+        } else {
+            let ended = timeout(Duration::from_secs(1), self.child.wait()).await;
+            ended.map_or(Silence::Mute, |status| {
+                status.map_or(Silence::Mute, Silence::Ended)
+            })
+        };
+        Err(match silence {
+            Silence::Ended(status) => self.fell(status).await,
+            Silence::Mute => self.lost("Hatari does not answer").await,
+        })
+    }
+
+    /// End a Hatari that can no longer be trusted, and say why.
+    async fn lost(&mut self, why: &str) -> String {
+        let _ = self.end().await;
+        self.last_words().await;
+        format!("{why}. The session is ended{}", self.log())
+    }
+
+    /// Write one line to stdin. False when nothing reads it any more.
+    async fn write(&mut self, line: &str) -> bool {
+        let line = format!("{line}\n");
+        self.stdin.write_all(line.as_bytes()).await.is_ok()
     }
 
     /// Write one line to the command fifo. False when nothing reads it, which is a Hatari
@@ -264,7 +405,11 @@ impl Hatari {
 
     /// End Hatari: asked first, then made to. An error is a Hatari that fell instead.
     pub async fn end(&mut self) -> Result<(Ended, String), String> {
-        let asked = self.send("hatari-debug quit").unwrap_or(false);
+        let asked = if self.frozen {
+            self.write("quit").await
+        } else {
+            self.send("hatari-debug quit").unwrap_or(false)
+        };
         if asked && let Ok(Ok(status)) = timeout(END, self.child.wait()).await {
             if status.success() {
                 return Ok((Ended::Quit, told(status)));
@@ -286,7 +431,7 @@ impl Hatari {
     /// The end of what Hatari wrote, ready to close a message. The session's folder has a
     /// new name each time: it is taken out.
     fn log(&self) -> String {
-        let text = self.output.text.lock().unwrap();
+        let text = &self.output.kept.lock().unwrap().text;
         let text = text.replace(&*self.folder.path().to_string_lossy(), "<session>");
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.is_empty() {
@@ -294,6 +439,29 @@ impl Hatari {
         }
         let from = lines.len().saturating_sub(SHOWN_LINES);
         format!(". The end of its log:\n{}", lines[from..].join("\n"))
+    }
+}
+
+impl Output {
+    fn add(&self, more: &str) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.text.push_str(more);
+        if kept.text.len() > 2 * KEPT {
+            let cut = kept.text.ceil_char_boundary(kept.text.len() - KEPT);
+            kept.text.drain(..cut);
+            kept.dropped += cut;
+        }
+    }
+
+    /// Where the next thing written will be.
+    fn end(&self) -> usize {
+        let kept = self.kept.lock().unwrap();
+        kept.dropped + kept.text.len()
+    }
+
+    fn since(&self, from: usize) -> String {
+        let kept = self.kept.lock().unwrap();
+        kept.text[from.saturating_sub(kept.dropped)..].into()
     }
 }
 
@@ -310,16 +478,39 @@ impl Machine {
     }
 }
 
+/// The registers in what the debugger answers to `r`, and to `e pc`. None unless every one
+/// is there.
+fn registers(told: &str, pc: &str) -> Option<Registers> {
+    let words: Vec<&str> = told.split_whitespace().collect();
+    let long = |name: String| {
+        let at = words.iter().position(|word| *word == name)?;
+        hexadecimal(words.get(at + 1)?, 8)
+    };
+    let sr = words.iter().find_map(|word| word.strip_prefix("SR="))?;
+    let pc = pc
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('$'))?;
+    Some(Registers {
+        d: (0..8)
+            .map(|n| long(format!("D{n}")))
+            .collect::<Option<_>>()?,
+        a: (0..8)
+            .map(|n| long(format!("A{n}")))
+            .collect::<Option<_>>()?,
+        pc: hexadecimal(pc, 8)?,
+        sr: hexadecimal(sr, 4)?,
+    })
+}
+
+fn hexadecimal(digits: &str, width: usize) -> Option<String> {
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some(format!("0x{value:0width$x}"))
+}
+
 async fn collect(mut reader: pipe::Receiver, output: Arc<Output>) {
     let mut bytes = [0; 4096];
     while let Ok(n @ 1..) = reader.read(&mut bytes).await {
-        let mut text = output.text.lock().unwrap();
-        text.push_str(&String::from_utf8_lossy(&bytes[..n]));
-        if text.len() > 2 * KEPT {
-            let cut = text.ceil_char_boundary(text.len() - KEPT);
-            text.drain(..cut);
-        }
-        drop(text);
+        output.add(&String::from_utf8_lossy(&bytes[..n]));
         output.more.notify_one();
     }
 }
@@ -431,5 +622,74 @@ fn told(status: ExitStatus) -> String {
         (Some(code), _) => format!("exit code {code}"),
         (None, Some(signal)) => format!("signal {signal}"),
         (None, None) => status.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn started() -> Hatari {
+        let settings = Settings {
+            tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
+            floppy: None,
+            machine: Machine::St,
+            memory_kib: 1024,
+            window: false,
+        };
+        let hatari = Hatari::start(&settings).await.unwrap();
+        // EmuTOS has started its 200 Hz counter.
+        sleep(Duration::from_secs(2)).await;
+        hatari
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_200_hz_counter_stands_still_while_frozen() {
+        let mut hatari = started().await;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            hatari.freeze().await.unwrap();
+            for _ in 0..2 {
+                let told = hatari.ask("m $4ba 4").await.unwrap();
+                let line = told.lines().find(|line| line.starts_with("000004BA:"));
+                seen.push(line.unwrap().to_owned());
+                sleep(Duration::from_secs(1)).await;
+            }
+            hatari.resume().await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_ne!(seen[1], seen[2]);
+        assert_eq!(seen[2], seen[3]);
+    }
+
+    /// Put a program at $70000 and let it run.
+    async fn run(hatari: &mut Hatari, program: &str) -> Result<(), String> {
+        hatari.freeze().await.unwrap();
+        for command in [&format!("w $70000 {program}"), "r pc=$70000", "r sr=$2700"] {
+            hatari.ask(command).await.unwrap();
+        }
+        hatari.resume().await
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_processor_that_waits_for_ever_can_be_frozen() {
+        let mut hatari = started().await;
+        run(&mut hatari, "$4e $72 $27 $00").await.unwrap(); // stop #$2700
+        sleep(Duration::from_millis(500)).await;
+        hatari.freeze().await.unwrap();
+        assert_eq!(hatari.registers().await.unwrap().pc, "0x00070000");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_processor_that_halts_is_told_with_the_reason() {
+        let mut hatari = started().await;
+        // movea.l #1,a7; move.w d0,-(a7): a fault, and no stack to tell it on.
+        let why = run(&mut hatari, "$2e $7c 0 0 0 1 $3f 0").await.unwrap_err();
+        assert!(why.starts_with("Hatari does not answer"), "{why}");
+        assert!(why.contains("Halt dialog"), "{why}");
     }
 }

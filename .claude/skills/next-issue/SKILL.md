@@ -13,7 +13,7 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 2. **Prove the gap.** Write the check that will hold the change, and see it red.
 3. **Build** the least that turns it green.
 4. **Run it for real.** For the driver or a tool:
-   `TOS=<image> xvfb-run -a cargo test --test live -- --ignored`. Ask where a ROM image is
+   `TOS=<image> xvfb-run -a cargo test -- --ignored`. Ask where a ROM image is
    if none is known. A step that was not run is reported as not run.
 5. **Review.** Commit, so that new files are read too, then one `/code-review medium` of the
    branch. Settle each finding as `CLAUDE.md` says, and read the diff for what its rule 2
