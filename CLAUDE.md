@@ -24,24 +24,26 @@ the target: what the product is once built. This file is how the work is done.
 
 ## Work
 
-- A change is made on a branch cut from a fresh `main`: `type/slug`, the issue's number
-  leading the slug (`feat/1-session-start-stop`). Nothing is committed or pushed to `main`.
+- A change is made on a branch cut from a fresh `main`: `type/slug`, the number of its
+  issue, when it has one, leading the slug (`feat/1-session-start-stop`). Nothing is
+  committed or pushed to `main`.
 - One change is one commit on `main`, in the least code that does it. No option without a
   use. A correction on the branch is a `git commit --fixup <sha>`.
 - A title is `type: description` or `type(scope): description`. Types: `feat` and `fix`
   for what a user of the server notices, else `docs`, `test`, `chore`, `refactor`, `ci`.
   Scopes are the tool groups: `session`, `machine`, `state`, `screen`. The description is
-  imperative and lowercase, at most 100 characters, with no period. A body is five lines at
-  most, and carries no `Co-Authored-By`.
+  imperative, starts in lowercase, is at most 100 characters and ends with no period. A
+  body is five lines at most, and carries no `Co-Authored-By`.
 - The gate is the pre-push hook: tests and `ruff`. Once per clone:
   `git config core.hooksPath .githooks`.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
 - Every change gets one pass of `python-reviewer` before it is pushed: code, a script or a
   document. Each finding is fixed, or declined by the owner.
-- The branch is pushed and a pull request opened, naming the issue it closes (`Closes #n`).
-  The agent squashes it into `main` under its title once the gate is green and every
-  finding is settled. No pull request waits for the owner: the review is what stands
+- The branch is pushed and a pull request opened under the commit's title, naming the
+  issue it closes when it has one (`Closes #n`). Once the gate is green and every finding
+  is settled, the agent squashes it into `main` under that title, with the commit's body
+  and nothing of its fixups. The owner reads no pull request: the review is what stands
   between a change and `main`.
 - Never force-push, rewrite published history, bypass a hook, tag or publish a version
   without the owner's word.
