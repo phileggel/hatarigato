@@ -20,7 +20,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use hatari::{Ended, Hatari, Machine, Registers, Settings};
+use hatari::{Ended, Hardware, Hatari, Machine, Registers, Settings};
 
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
@@ -288,6 +288,17 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let done = session.as_mut().unwrap().registers().await;
+        over(&mut session, done).map(Json)
+    }
+
+    /// Read how the hardware of the frozen machine is set, on an ST or a Mega ST: the memory
+    /// size, the video base, the synchronisation, the palette, the resolution, and the
+    /// interrupts and timers of the MFP. Nothing in the machine changes.
+    #[tool]
+    async fn hardware(&self) -> Result<Json<Hardware>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let done = session.as_mut().unwrap().hardware().await;
         over(&mut session, done).map(Json)
     }
 

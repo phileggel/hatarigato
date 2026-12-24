@@ -113,6 +113,57 @@ pub struct Registers {
     sr: String,
 }
 
+/// How the hardware is set, by address.
+#[derive(Serialize, JsonSchema)]
+pub struct Hardware {
+    registers: Vec<Register>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Register {
+    address: String,
+    /// What the register is for. A timer's `reload` is the value it counts down from. The
+    /// machine itself reads the count there, which Hatari does not give.
+    name: String,
+    /// Its value in hexadecimal, a byte or a word. A bit the register does not have is 0.
+    value: String,
+}
+
+/// The registers that Hatari's memory holds as the machine set them: the address, the size,
+/// the bits there are, the name. Others, such as the video address counter, hold what was
+/// last read or written there, and not what the machine would read.
+const HELD: [(u32, usize, u16, &str); 5] = [
+    (0xff8001, 1, 0x0f, "memory configuration"),
+    (0xff8201, 1, 0xff, "video base, high byte"),
+    (0xff8203, 1, 0xff, "video base, middle byte"),
+    (0xff820a, 1, 0x03, "synchronisation mode"),
+    (0xff8260, 1, 0x03, "resolution"),
+];
+const PALETTE: u32 = 0xff8240;
+
+/// The registers of the MFP: the address, what `info mfp` calls it, the name. Hatari's memory
+/// is out of date for some.
+const MFP: [(u32, &str, &str); 18] = [
+    (0xfffa03, "Active Edge", "active edge"),
+    (0xfffa05, "Data Direction", "data direction"),
+    (0xfffa07, "Interrupt A Enable", "interrupt enable A"),
+    (0xfffa09, "Interrupt B Enable", "interrupt enable B"),
+    (0xfffa0b, "Interrupt A Pending", "interrupt pending A"),
+    (0xfffa0d, "Interrupt B Pending", "interrupt pending B"),
+    (0xfffa0f, "Interrupt A In-Service", "interrupt in service A"),
+    (0xfffa11, "Interrupt B In-Service", "interrupt in service B"),
+    (0xfffa13, "Interrupt A Mask", "interrupt mask A"),
+    (0xfffa15, "Interrupt B Mask", "interrupt mask B"),
+    (0xfffa17, "Vector", "vector"),
+    (0xfffa19, "Timer A Control", "timer A control"),
+    (0xfffa1b, "Timer B Control", "timer B control"),
+    (0xfffa1d, "Timer C/D Control", "timers C and D control"),
+    (0xfffa1f, "Timer A Data", "timer A reload"),
+    (0xfffa21, "Timer B Data", "timer B reload"),
+    (0xfffa23, "Timer C Data", "timer C reload"),
+    (0xfffa25, "Timer D Data", "timer D reload"),
+];
+
 pub struct Hatari {
     child: Child,
     /// Where its debugger reads, once the machine is frozen.
@@ -123,6 +174,7 @@ pub struct Hatari {
     fifo: PathBuf,
     folder: TempDir,
     pub version: String,
+    machine: Machine,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -206,6 +258,7 @@ impl Hatari {
             fifo,
             folder,
             version,
+            machine: settings.machine,
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -442,6 +495,44 @@ impl Hatari {
                 Err(self.lost(&why).await)
             }
         }
+    }
+
+    /// How the hardware of the frozen machine is set.
+    pub async fn hardware(&mut self) -> Result<Hardware, String> {
+        if !matches!(self.machine, Machine::St | Machine::MegaSt) {
+            return Err(format!(
+                "the hardware is read only on an ST or a Mega ST, and this is a {}: \
+                 what Hatari gives for it was not checked",
+                self.machine.name()
+            ));
+        }
+        let colours = (0..16).map(|n| (PALETTE + 2 * n, 2, 0x777, format!("colour {n}")));
+        let held = HELD.map(|(address, size, bits, name)| (address, size, bits, name.into()));
+        let mut registers = Vec::new();
+        for (address, size, bits, name) in held.into_iter().chain(colours) {
+            let bytes = self.read_memory(address, size).await?;
+            let value = bytes.iter().fold(0, |value, b| value << 8 | u16::from(*b)) & bits;
+            registers.push(Register {
+                address: format!("0x{address:08x}"),
+                name,
+                value: format!("0x{value:0width$x}", width = 2 * size),
+            });
+        }
+        let told = self.ask("info mfp").await?;
+        for (address, label, name) in MFP {
+            let value = told
+                .lines()
+                .find_map(|line| line.strip_prefix(label)?.strip_prefix(':'))
+                .and_then(|value| u8::from_str_radix(value.trim().strip_prefix("0x")?, 16).ok())
+                .ok_or_else(|| format!("{label:?} cannot be read in:\n{told}"))?;
+            registers.push(Register {
+                address: format!("0x{address:08x}"),
+                name: name.into(),
+                value: format!("0x{value:02x}"),
+            });
+        }
+        registers.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(Hardware { registers })
     }
 
     /// Refuse what is not all in the machine's memory. Hatari does not: it reads zeros
@@ -981,5 +1072,111 @@ mod tests {
         assert!(why.starts_with("the machine was reset"), "{why}");
         reset.await.unwrap();
         hatari.registers().await.unwrap();
+    }
+
+    /// The registers, one `address value` a line.
+    async fn hardware(hatari: &mut Hatari) -> Vec<String> {
+        let read = hatari.hardware().await.unwrap().registers;
+        read.iter()
+            .map(|r| format!("{} {}", &r.address[4..], r.value))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_hardware_is_what_the_machine_set_and_not_what_it_read_last() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        let before = hardware(&mut hatari).await;
+        assert_eq!(hardware(&mut hatari).await, before);
+        let video = hatari.ask("info video").await.unwrap();
+        let base = u32::from_str_radix(
+            video
+                .split("Video base   : 0x")
+                .nth(1)
+                .unwrap()
+                .split('\n')
+                .next()
+                .unwrap(),
+            16,
+        )
+        .unwrap();
+        for (address, value) in [("ff8201", base >> 16), ("ff8203", base >> 8 & 0xff)] {
+            assert!(
+                before.contains(&format!("{address} 0x{value:02x}")),
+                "{before:?}"
+            );
+        }
+        // EmuTOS runs its 200 Hz timer: 2457600 / 64 / 192.
+        for line in ["fffa1d 0x51", "fffa23 0xc0"] {
+            assert!(before.contains(&line.into()), "{before:?}");
+        }
+
+        // The machine sets registers, then reads each one back, and loops. What it read is
+        // at $71000 on.
+        let set: [(u32, u32); 10] = [
+            (0xffff8201, 0x07),
+            (0xffff8203, 0x80),
+            (0xffff820a, 0x02),
+            (0xffff8260, 0x01),
+            (0xfffffa07, 0x20),
+            (0xfffffa13, 0x20),
+            (0xfffffa1f, 0x7b),
+            (0xfffffa19, 0x07),
+            (0xfffffa17, 0x40),
+            (0xfffffa15, 0x00),
+        ];
+        let mut program: Vec<u8> = Vec::new();
+        let mut line = |words: &[u32]| {
+            for word in words {
+                program.extend((*word as u16).to_be_bytes());
+            }
+        };
+        // move.w #$0635,$ffff8242.l; then move.w $ffff8242.l,$71100.l
+        line(&[0x33fc, 0x0635, 0xffff, 0x8242]);
+        line(&[0x33f9, 0xffff, 0x8242, 0x0007, 0x1100]);
+        // move.b #value,address.l
+        for (address, value) in set {
+            line(&[0x13fc, value, address >> 16, address]);
+        }
+        // move.b address.l,$71000+n.l, a while later for the timer to have counted.
+        line(&[0x303c, 0x7fff, 0x51c8, 0xfffe]);
+        for (n, (address, _)) in set.iter().enumerate() {
+            line(&[0x13f9, address >> 16, *address, 0x0007, 0x1000 + n as u32]);
+        }
+        line(&[0x60fe]);
+        hatari.write_memory(0x70000, &program).await.unwrap();
+        for command in ["r pc=$70000", "r sr=$2700"] {
+            hatari.ask(command).await.unwrap();
+        }
+        let end = 0x70000 + program.len() - 2;
+        assert!(
+            hatari
+                .run_until(&format!("pc = ${end:x}"), 50)
+                .await
+                .unwrap()
+        );
+
+        let after = hardware(&mut hatari).await;
+        let told = |address: u32| {
+            let start = format!("{:06x} 0x", address & 0xff_ffff);
+            let line = after.iter().find_map(|line| line.strip_prefix(&start));
+            u32::from_str_radix(line.unwrap(), 16).unwrap()
+        };
+        let read = hatari.read_memory(0x71000, set.len()).await.unwrap();
+        for ((address, value), read) in set.into_iter().zip(read) {
+            assert_eq!(told(address), value, "{address:x}");
+            // The timer counts; the synchronisation and the resolution have two bits.
+            match address {
+                0xfffffa1f => assert_ne!(u32::from(read), value),
+                0xffff820a | 0xffff8260 => assert_eq!(u32::from(read) & 3, value),
+                _ => assert_eq!(u32::from(read), value, "{address:x}"),
+            }
+        }
+        assert_eq!(told(0xffff8242), 0x635);
+        // A timer A that ran out, held off by the processor, is pending.
+        assert!(hatari.run_until("pc = 1", 50).await.is_ok_and(|met| !met));
+        let after = hardware(&mut hatari).await;
+        assert!(after.contains(&"fffa0b 0x20".into()), "{after:?}");
     }
 }
