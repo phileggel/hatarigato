@@ -135,27 +135,46 @@ fn memory_reads_the_same_twice_and_holds_what_is_written() {
     let mut server = started(json!({"tos": tos(), "window": false}));
     std::thread::sleep(Duration::from_secs(2));
     server.call("freeze", json!({})).unwrap();
-    let mut read = |address: &str, length: usize| {
+    let read = |server: &mut Server, address: &str, length: usize| {
         let request = json!({"address": address, "length": length});
         server
             .call("read_memory", request)
             .map(|read| read["bytes"].clone())
     };
-    let counter = read("0x4ba", 4).unwrap();
-    let all = read("0x0", 1024 * 1024).unwrap();
+    let counter = read(&mut server, "0x4ba", 4).unwrap();
+    let all = read(&mut server, "0x0", 1024 * 1024).unwrap();
+    let held = tempfile::tempdir().unwrap();
+    let file = held.path().join("all.bin");
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(read("0x4ba", 4).unwrap(), counter);
-    assert_eq!(read("0x0", 1024 * 1024).unwrap(), all);
+    assert_eq!(read(&mut server, "0x4ba", 4).unwrap(), counter);
+    assert_eq!(read(&mut server, "0x0", 1024 * 1024).unwrap(), all);
+    let kept = json!({"address": "0x0", "length": 1024 * 1024, "file": file});
+    let done = server.call("read_memory", kept).unwrap();
+    assert_eq!(
+        done,
+        json!({"address": "0x00000000", "length": 1024 * 1024})
+    );
+    let kept: String = fs::read(&file)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(all == kept.as_str());
 
     // The ROM is the image, at the place its header gives.
     let image = fs::read(tos()).unwrap();
     let start: String = image[..48].iter().map(|b| format!("{b:02x}")).collect();
     let base = u32::from_be_bytes(image[8..12].try_into().unwrap());
-    assert_eq!(read(&format!("{base:#x}"), 48).unwrap(), start);
-    let refused = read(&format!("{:#x}", base as usize + image.len()), 1).unwrap_err();
+    assert_eq!(read(&mut server, &format!("{base:#x}"), 48).unwrap(), start);
+    let refused = read(
+        &mut server,
+        &format!("{:#x}", base as usize + image.len()),
+        1,
+    )
+    .unwrap_err();
     assert!(refused.contains("nor in ROM"), "{refused}");
     // Hatari would answer zeros.
-    let refused = read("0x100000", 1).unwrap_err();
+    let refused = read(&mut server, "0x100000", 1).unwrap_err();
     assert!(refused.contains("is not all in RAM"), "{refused}");
 
     // Far more than one command of the debugger takes, and from an odd address.

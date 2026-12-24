@@ -1388,3 +1388,39 @@ fn a_capture_is_an_image_kept_in_a_new_file() {
     assert!(refused.contains("only on an ST or a Mega ST"), "{refused}");
     assert!(!Path::new(&none).exists());
 }
+
+#[test]
+fn a_read_kept_as_a_file_holds_the_bytes_and_answers_none() {
+    let hatari = False::sound();
+    let file = hatari.path("a read.bin");
+    let read = json!({"address": "0x70000", "length": 3, "file": file});
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let refused = server.call("read_memory", read.clone()).unwrap_err();
+    assert_eq!(refused, "the machine is running");
+    server.call("freeze", json!({})).unwrap();
+    let write = json!({"address": "0x70000", "bytes": "00ff41"});
+    server.call("write_memory", write).unwrap();
+    let done = server.call("read_memory", read.clone()).unwrap();
+    assert_eq!(done, json!({"address": "0x00070000", "length": 3}));
+    assert_eq!(fs::read(&file).unwrap(), [0, 0xff, 0x41]);
+
+    let write = json!({"address": "0x70000", "bytes": "000000"});
+    server.call("write_memory", write).unwrap();
+    let refused = server.call("read_memory", read).unwrap_err();
+    assert!(refused.contains("is already there"), "{refused}");
+    assert_eq!(fs::read(&file).unwrap(), [0, 0xff, 0x41]);
+    let nowhere = json!({"address": "0x70000", "length": 3, "file": hatari.path("nowhere/a")});
+    let refused = server.call("read_memory", nowhere).unwrap_err();
+    assert!(refused.contains("nowhere/a: not written"), "{refused}");
+
+    let hatari = False::with(SOUND, "save() { echo > \"$1\"; }", "exit 0");
+    let file = hatari.path("short.bin");
+    let read = json!({"address": "0x70000", "length": 3, "file": file});
+    let refused = frozen(&hatari).call("read_memory", read).unwrap_err();
+    assert!(
+        refused.contains("1 bytes were read, and not 3"),
+        "{refused}"
+    );
+    assert!(!Path::new(&file).exists());
+}
