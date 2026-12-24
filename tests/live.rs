@@ -180,3 +180,60 @@ fn memory_reads_the_same_twice_and_holds_what_is_written() {
     let later = server.call("read_memory", request).unwrap();
     assert_ne!(later["bytes"], counter);
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    // The handler of the 200 Hz timer: the vector at $114 names it.
+    let long = |server: &mut Server, address: &str| {
+        let request = json!({"address": address, "length": 4});
+        let bytes = server.call("read_memory", request).unwrap()["bytes"].clone();
+        u32::from_str_radix(bytes.as_str().unwrap(), 16).unwrap()
+    };
+    let handler = long(&mut server, "0x114");
+    let mut ticks = Vec::new();
+    for _ in 0..2 {
+        let until = json!({"condition": format!("pc = ${handler:x}"), "frames": 50});
+        assert_eq!(
+            server.call("run_until", until).unwrap(),
+            json!({"state": "frozen", "met": true})
+        );
+        let registers = server.call("registers", json!({})).unwrap();
+        assert_eq!(registers["pc"], format!("0x{handler:08x}"));
+        ticks.push(long(&mut server, "0x4ba"));
+    }
+    assert_eq!(ticks[0] + 1, ticks[1]);
+
+    // The machine counts its own frames at $466.
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        let never = json!({"condition": "pc = 1", "frames": 50});
+        assert_eq!(
+            server.call("run_until", never).unwrap(),
+            json!({"state": "frozen", "met": false})
+        );
+        frames.push(long(&mut server, "0x466"));
+    }
+    assert_eq!([frames[0] + 50, frames[1] + 50], [frames[1], frames[2]]);
+
+    // Longer than Hatari may take to answer.
+    let never = json!({"condition": "pc = 1", "frames": 600});
+    assert_eq!(server.call("run_until", never).unwrap()["met"], false);
+
+    for (condition, said) in [
+        ("nonsense = 1", "invalid variable/register/symbol name"),
+        ("pc", "condition comparison missing"),
+        ("all", "condition comparison missing"),
+    ] {
+        let request = json!({"condition": condition, "frames": 1});
+        let refused = server.call("run_until", request).unwrap_err();
+        assert!(refused.contains(said), "{refused}");
+        assert!(
+            !refused.contains("(dec)") && !refused.contains(":once"),
+            "{refused}"
+        );
+    }
+}
