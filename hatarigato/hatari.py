@@ -1,14 +1,12 @@
 """Hatari session control over the command FIFO.
 
-An Emulator wraps one Hatari process: launch options, debugger commands
-(breakpoints, memory pokes, savebin, state save/load), screenshots, and
-exact framebuffer capture through the video base registers.
+An Emulator speaks to one Hatari process: debugger commands (breakpoints,
+memory pokes, savebin, state save/load), screenshots, and exact framebuffer
+capture through the video base registers.
 """
 
 import errno
 import os
-import shutil
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -18,11 +16,6 @@ from . import screen
 # The final chunk of a PNG: a zero-length IEND and its constant CRC. Its
 # presence is what says the file is complete rather than merely open.
 PNG_END = b"IEND\xae\x42\x60\x82"
-
-# Which Hatari to run: whatever is first on PATH, unless $HATARI names another.
-# A machine can carry two builds, and reproducing a capture needs the one that
-# took it.
-DEFAULT_EXE = os.environ.get("HATARI", "hatari")
 
 # How long `send` waits for something to be reading the fifo before it
 # refuses. The open is the only unbounded wait in this file — every read
@@ -35,100 +28,13 @@ DEFAULT_EXE = os.environ.get("HATARI", "hatari")
 # that closes and reopens around each EOF instead.
 SEND_TIMEOUT = 2.0
 
-# How long `quit` gives the emulator to go on its own before it is
-# terminated, and again before it is killed. Measured on 2.6.1: a healthy
-# Hatari exits 0.10s after the debugger's quit, and one stopped at a FATAL
-# modal error never does — it is still up 15 seconds later, still holding
-# the fifo, having taken the command and ignored it. Five seconds is fifty
-# times the healthy exit and well short of noticing a wedged one by hand.
-QUIT_TIMEOUT = 5.0
-
 
 class Emulator:
-    def __init__(self, tos, shots_dir, fifo="/tmp/hatarigato-fifo",
-                 log="/tmp/hatarigato.log", disk_a=None, harddrive=None,
-                 extra=(), exe=None):
-        self.exe = exe or DEFAULT_EXE
-        self.tos = str(tos)
+    def __init__(self, shots_dir, fifo="/tmp/hatarigato-fifo",
+                 log="/tmp/hatarigato.log"):
         self.shots = Path(shots_dir)
         self.fifo = fifo
         self.log = Path(log)
-        self.disk_a = disk_a
-        self.harddrive = harddrive
-        self.extra = list(extra)
-        # The running emulator, once `launch` starts one. `quit` is the
-        # only thing that ends it, so this is what it has to end.
-        self.proc = None
-
-    def resolved(self):
-        """The path `exe` actually names, so a log records a build and not
-        a word. `hatari` is whatever PATH says today, which is not the same
-        answer tomorrow on a machine carrying two."""
-        return shutil.which(self.exe) or self.exe
-
-    def version(self):
-        """Hatari's own version line, or why it could not be asked."""
-        try:
-            out = subprocess.run([self.exe, "--version"], capture_output=True,
-                                 text=True, timeout=10).stdout
-        except (OSError, subprocess.SubprocessError) as e:
-            return "version unknown: %s" % e
-        line = next((ln for ln in out.splitlines() if ln.strip()), "")
-        return line.strip() or "version unknown: no output"
-
-    def launch(self, grab=False, sound=False):
-        """`grab` locks the host pointer inside the window, which is the only
-        way to play by hand: without it the emulated pointer moves on relative
-        SDL events, so a fast movement runs the host cursor out of the window
-        and the two stop agreeing. AltGr+m toggles it back off. `sound` turns
-        the YM emulation on, for listening sessions; frame verification keeps
-        it off.
-
-        The emulator is started in **its own session**, so that it survives
-        the script that brought it up for a person to play by hand. Nothing
-        here waits for the child: `quit` ends it, and reaps it."""
-        self.shots.mkdir(parents=True, exist_ok=True)
-        if os.path.exists(self.fifo):
-            os.unlink(self.fifo)
-        args = [
-            self.exe,
-            "--tos", self.tos,
-            "--machine", "st",
-            "--memsize", "1",
-            "--fast-boot", "on",
-            "--sound", "44100" if sound else "off",
-            "--cmd-fifo", self.fifo,
-            "--screenshot-dir", str(self.shots),
-            "--statusbar", "off",
-            "--confirm-quit", "off",
-        ]
-        if self.disk_a:
-            args += ["--disk-a", str(self.disk_a), "--disk-b", ""]
-        if self.harddrive:
-            args += ["--harddrive", str(self.harddrive)]
-        if grab:
-            args += ["--grab"]
-        args += self.extra
-        # Head the log with which build answered, resolved to a path: a
-        # disagreeing capture can come from the emulator having changed.
-        handle = open(self.log, "w")
-        handle.write("; hatari: %s\n; %s\n" % (self.resolved(), self.version()))
-        handle.flush()
-        self.proc = subprocess.Popen(
-            args,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        for _ in range(100):
-            if os.path.exists(self.fifo):
-                return
-            time.sleep(0.1)
-        # A launch that failed still started something. Left alone it holds
-        # the fifo and outlives the shell that ran the driver, and the next
-        # launch meets a machine nobody knows about.
-        self._reap()
-        raise RuntimeError("hatari did not create the fifo")
 
     def send(self, *lines):
         """Writes every line in ONE open of the fifo.
@@ -543,46 +449,3 @@ class Emulator:
             self._await(want, "VBL = %d" % vbl, timeout)
             out.append((vbl, self._assemble(want, name, base)))
         return out
-
-    def quit(self):
-        """Ask the emulator to exit, then make sure it did.
-
-        Asking is not enough on its own. A Hatari stopped at a modal error
-        — the shape a bad ROM or a missing disk takes — accepts the command
-        off the fifo and goes on running, so a fire-and-forget quit leaves
-        a machine holding the fifo that only `pkill` ends.
-        """
-        # `hatari-shortcut quit` is deprecated in 2.6; the debugger form
-        # works on 2.4.1 too and takes an optional exit value.
-        try:
-            self.debug("quit")
-        except (RuntimeError, OSError):
-            # Nothing is reading the fifo, or there is no fifo to read.
-            # Either way there is nothing to ask, which is this method's
-            # own goal already met — or a process that stopped reading and
-            # is still there to be reaped. `send` is right to raise both
-            # at every other caller; here they are the answer.
-            pass
-        self._reap()
-
-    def _reap(self):
-        """End the process `launch` started, and wait until it has ended.
-
-        Nothing where this Emulator did not start one: an object that never
-        launched has nothing to answer for, and neither does one whose
-        emulator has already been reaped.
-        """
-        if self.proc is None:
-            return
-        try:
-            self.proc.wait(timeout=QUIT_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=QUIT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                # SIGTERM refused too. Nothing below this is negotiable,
-                # and a wait with no timeout is safe against SIGKILL.
-                self.proc.kill()
-                self.proc.wait()
-        self.proc = None

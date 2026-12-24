@@ -10,7 +10,10 @@ publish = false
 [dependencies]
 libc = "0.2.192"
 rmcp = { version = "3.17.0", default-features = false, features = ["macros", "server", "transport-io"] }
-tokio = { version = "1.55.0", features = ["macros", "rt", "time"] }
+schemars = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "registry", "std"] }
 
 [dev-dependencies]
