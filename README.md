@@ -22,17 +22,33 @@ still ends as a script or a test in the project that needed it.
 
 It knows Hatari and the Atari ST, and no game.
 
-## Prior art
-
-[ShirazMCP](https://github.com/shazz/ShirazMCP) (MIT) does this and much more, in Rust.
-Code taken from it carries its licence notice.
+An answer is a fact, in a fixed form: what was read or done, and the same bytes for the
+same call on the same frozen machine. What cannot be established is refused, with the
+reason.
 
 ## Requirements
 
-Python 3 with no package to install, and [Hatari](https://www.hatari-emu.org/) 2.6.1 or later,
-on the `PATH` or named by `$HATARI`.
+Linux on x86-64, and [Hatari](https://www.hatari-emu.org/) 2.6.1 or later, on the `PATH`
+or named by `$HATARI`.
 
 A ROM image is needed too: [EmuTOS](https://emutos.sourceforge.io/) is free.
+
+## Install
+
+It is one program, written in Rust on the official MCP SDK, with nothing else to install.
+Take `hatarigato` from the [releases](https://github.com/phileggel/hatarigato/releases), or
+build a version from source:
+
+    cargo install --git https://github.com/phileggel/hatarigato --tag <version>
+
+Then name it to the agent. For Claude Code:
+
+    claude mcp add hatarigato -- /path/to/hatarigato
+
+## See also
+
+[ShirazMCP](https://github.com/shazz/ShirazMCP) (MIT) also drives Hatari for an agent, in
+Rust, with a wider scope. Code taken from it carries its licence notice.
 
 ## Licence
 
