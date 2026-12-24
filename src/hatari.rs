@@ -68,8 +68,11 @@ const TAKEN: &str = "condition(s) added:";
 /// What it writes when it takes a floppy image.
 const INSERTED: &str = "Inserted disk '";
 
-/// How many frames a floppy image is tried for. The ROM reads the drive in its first ones.
-const TRIED: u16 = 100;
+const NOT_TAKEN: &str = "Hatari did not take the floppy image";
+
+/// How many frames a drive has to answer: a disk turns five times a second, and the
+/// controller gives up after five turns.
+const TURNS: u16 = 150;
 
 pub struct Settings {
     pub tos: PathBuf,
@@ -352,7 +355,7 @@ impl Hatari {
         }
         // Hatari starts all the same with a floppy image it could not take.
         if floppy && !output.contains(INSERTED) {
-            return Err("Hatari did not take the floppy image".into());
+            return Err(NOT_TAKEN.into());
         }
         Ok(())
     }
@@ -685,52 +688,94 @@ impl Hatari {
         }
     }
 
-    /// Put a copy of a floppy image in drive A, in place of the one that is there. The machine
-    /// stays as it is, running or frozen.
-    pub async fn insert_floppy(&mut self, floppy: &Path) -> Result<(), String> {
-        readable(floppy)?;
-        // For an image it does not know, Hatari ejects the one that is there. It takes one that
-        // is too short, and falls once the machine turns the disk. Another one tries it first.
+    /// Copy a floppy image into the session's folder, once another Hatari has read it. For an
+    /// image it does not know, Hatari ejects the one that is there. It takes one that is too
+    /// short, and falls once the machine turns the disk.
+    pub async fn tried(&mut self, floppy: &Path) -> Result<PathBuf, String> {
+        let folder = format!("floppy-{}", self.marker());
+        let folder = self.folder.path().join(folder);
+        let copy = copied(floppy, &folder)?;
+        // The debugger takes neither a space nor a long name. Hatari goes by the extension.
+        let name = copy.file_name().unwrap().to_string_lossy().to_lowercase();
+        let packed = name.strip_suffix(".gz");
+        let extension = packed
+            .unwrap_or(&name)
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        let extension: String = extension
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let end = if packed.is_some() { ".gz" } else { "" };
+        let tried = folder.join(format!("disk.{extension}{end}"));
+        fs::rename(&copy, &tried)
+            .map_err(|why| format!("{}: not copied: {why}", floppy.display()))?;
+
         let settings = Settings {
             tos: self.tos.clone(),
-            floppy: Some(floppy.into()),
+            floppy: Some(tried.clone()),
             machine: self.machine,
             memory_kib: self.memory_kib,
             window: false,
         };
-        let tried = async {
-            let mut other = Hatari::start(&settings).await?;
-            other.freeze().await?;
-            other.run_until("pc = 1", TRIED).await?;
-            other.end().await
-        };
-        tried.await.map_err(|why| {
+        let refused = |why| {
             let name = floppy.display();
             format!("{name}: Hatari does not take this floppy image: {why}")
+        };
+        let untried = |why| format!("the floppy image could not be tried: {why}");
+        let mut other = Hatari::start(&settings).await.map_err(|why| {
+            if why.contains(NOT_TAKEN) {
+                refused(why)
+            } else {
+                untried(why)
+            }
         })?;
+        match other.reads_a_floppy().await {
+            Ok(()) => other.end().await.map(|_| tried).map_err(untried),
+            Err(why) if other.ended() => Err(refused(why)),
+            Err(why) => Err(untried(why)),
+        }
+    }
 
-        // The debugger takes no file name with a space.
-        let folder = format!("floppy-{}", self.marker());
-        let copy = copied(floppy, &self.folder.path().join(&folder))?;
-        let name = copy.file_name().unwrap().to_string_lossy();
-        let name = name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_");
-        fs::rename(&copy, copy.with_file_name(&name))
-            .map_err(|why| format!("{}: not copied: {why}", floppy.display()))?;
+    /// Have the machine turn the disk in drive A, whatever its ROM does, until its controller
+    /// has looked for a sector.
+    async fn reads_a_floppy(&mut self) -> Result<(), String> {
+        self.freeze().await?;
+        // Drive A, side 0, by the sound chip's port; the command "read address"; wait for its
+        // end, told by bit 5 of $fffa01; then for ever.
+        let program = "w $70000 $11 $fc $00 $0e $88 $00 $11 $fc $00 $05 $88 $02 \
+                       $31 $fc $00 $80 $86 $06 $31 $fc $00 $c0 $86 $04 \
+                       $08 $38 $00 $05 $fa $01 $66 $f8 $60 $fe";
+        for command in [program, "r pc=$70000", "r sr=$2700"] {
+            self.ask(command).await?;
+        }
+        if self.run_until("pc = $70020", TURNS).await? {
+            Ok(())
+        } else {
+            Err("its drive does not answer".into())
+        }
+    }
 
+    /// Put a floppy that was tried in drive A, in place of the one that is there. The machine
+    /// stays as it is, running or frozen.
+    pub async fn insert_floppy(&mut self, tried: &Path) -> Result<(), String> {
+        let name = tried
+            .strip_prefix(self.folder.path())
+            .expect("a floppy that was tried is in the session's folder")
+            .display()
+            .to_string();
         let ran = !self.frozen;
         if ran {
             self.freeze().await?;
         }
-        let told = self
-            .ask(&format!("setopt --disk-a {folder}/{name}"))
-            .await?;
+        let told = self.ask(&format!("setopt --disk-a {name}")).await?;
         if ran {
             self.resume().await?;
         }
         if !told.contains(INSERTED) {
-            return Err(format!(
-                "Hatari did not take the floppy image, and drive A may be empty:\n{told}"
-            ));
+            return Err(format!("{NOT_TAKEN}, and drive A may be empty:\n{told}"));
         }
         Ok(())
     }
@@ -1520,7 +1565,7 @@ mod tests {
             held
         };
         let first = image("first.st", &floppy(0x11));
-        let second = image("the second.st", &floppy(0x22));
+        let second = image(&format!("the {}.ST", "second".repeat(40)), &floppy(0x22));
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: Some(first.clone()),
@@ -1539,7 +1584,8 @@ mod tests {
                     hatari.freeze().await.unwrap();
                 }
                 if let Some(file) = inserted {
-                    hatari.insert_floppy(file).await.unwrap();
+                    let tried = hatari.tried(file).await.unwrap();
+                    hatari.insert_floppy(&tried).await.unwrap();
                 }
                 assert_eq!(hatari.frozen, frozen);
                 if !frozen {
@@ -1561,7 +1607,7 @@ mod tests {
             image("bad.msa", b"none"),
             image("bad.bin", &floppy(0x33)),
         ] {
-            let refused = hatari.insert_floppy(&bad).await.unwrap_err();
+            let refused = hatari.tried(&bad).await.unwrap_err();
             assert!(
                 refused.contains("Hatari does not take this floppy image"),
                 "{refused}"

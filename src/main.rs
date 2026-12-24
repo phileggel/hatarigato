@@ -356,10 +356,16 @@ impl Hatarigato {
     async fn insert_floppy(
         &self,
         Parameters(request): Parameters<FloppyRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<Kept>, String> {
         let mut session = self.session.lock().await;
         up(&mut session).await?;
-        let done = session.as_mut().unwrap().insert_floppy(&request.file).await;
+        let hatari = session.as_mut().unwrap();
+        let tried = tokio::select! {
+            tried = hatari.tried(&request.file) => tried?,
+            () = context.ct.cancelled() => return Err("cancelled".into()),
+        };
+        let done = hatari.insert_floppy(&tried).await;
         over(&mut session, done)?;
         let frozen = session.as_ref().unwrap().frozen;
         Ok(Json(Kept {

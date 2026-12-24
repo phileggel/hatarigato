@@ -1479,3 +1479,48 @@ fn a_floppy_that_hatari_does_not_take_is_no_success() {
     // The machine still runs.
     server.call("freeze", json!({})).unwrap();
 }
+
+#[test]
+fn a_cancelled_change_of_floppy_changes_nothing() {
+    let slow = "setopt() { echo > changed; }; [ -e ../slow ] && sleep 2";
+    let hatari = False::with(SOUND, slow, "exit 0");
+    let file = hatari.path("a.st");
+    fs::write(&file, "a").unwrap();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let pid = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    fs::write(folder.join("../slow"), "").unwrap();
+    let call = json!({"name": "insert_floppy", "arguments": {"file": file}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(500));
+    let other = children(server.child.id())
+        .into_iter()
+        .find(|one| *one != pid)
+        .unwrap();
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert!(gone(other));
+    server.call("freeze", json!({})).unwrap();
+    assert!(!folder.join("changed").exists());
+    assert_eq!(hatari.sessions(), 1);
+}
+
+#[test]
+fn a_floppy_that_could_not_be_tried_is_not_called_a_bad_one() {
+    let hatari = False::sound();
+    let file = hatari.path("a.st");
+    fs::write(&file, "a").unwrap();
+    let mut server = frozen(&hatari);
+    fs::remove_file(hatari.path("tos.img")).unwrap();
+    let refused = server
+        .call("insert_floppy", json!({ "file": file }))
+        .unwrap_err();
+    assert!(
+        refused.starts_with("the floppy image could not be tried: "),
+        "{refused}"
+    );
+    assert!(refused.contains("tos.img: No such file"), "{refused}");
+    server.call("registers", json!({})).unwrap();
+}
