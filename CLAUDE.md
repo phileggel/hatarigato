@@ -44,8 +44,9 @@ and this file and the project's documents hold only what is this project's own.
   it removes that part.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a cargo test --test live -- --ignored`.
-- Every change gets one pass of `reviewer` before it is pushed: code, a script or a
-  document. Each finding is fixed, or declined by the owner.
+- Every change gets one `/code-review medium` before it is pushed: code, a script or a
+  document. Each finding is reproduced, by a test seen red where one can hold it, then
+  fixed, or declined by the owner.
 - The branch is pushed and a pull request opened under the commit's title, naming the
   issue it closes when it has one (`Closes #n`). Once the gate and
   `Quality` are green and every finding is settled, the agent squashes it into `main`
