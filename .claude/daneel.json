@@ -1,0 +1,13 @@
+{
+  "plan-batch": {
+    "owner": "phileggel",
+    "number": 11,
+    "workflow": "CLAUDE.md"
+  },
+  "backlog": {
+    "target": 15
+  },
+  "flow-audit": {
+    "path_roots": ["hatarigato/", "tests/", ".github/", ".claude/", ".githooks/"]
+  }
+}

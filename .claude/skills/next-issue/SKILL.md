@@ -1,14 +1,15 @@
 ---
 name: next-issue
-description: Take one hatarigato issue from Ready to closed - pick it, build it, prove it, have it reviewed, merge it. Use when the owner says to take the next issue, or names one to do.
+description: Take one hatarigato issue from Queued to closed - pick it, build it, prove it, have it reviewed, merge it. Use when the owner says to take the next issue, or names one to do.
 ---
 
 # Next issue
 
-1. **Pick.** The issue the owner named, or the top of Ready:
+1. **Pick.** The issue the owner named, or the top of Queued:
    `gh project item-list 11 --owner phileggel --format json`. Read the whole
-   issue. If its *Done when* is missing or reads two ways, ask one question and stop.
-   Move it to In progress, and cut its branch from a fresh `main`.
+   issue. If the *Done when* of a feature or a bug is missing, or the issue reads two
+   ways, ask one question and stop. Move it to In progress, and cut its branch from a
+   fresh `main`.
 2. **Prove the gap.** Write the check that will hold the change, and see it red.
 3. **Build** the least that turns it green.
 4. **Run it for real.** For the driver or a tool:
@@ -17,8 +18,9 @@ description: Take one hatarigato issue from Ready to closed - pick it, build it,
 5. **Review.** One pass of `python-reviewer`, with one or two precise questions. Fix each
    finding, or put it to the owner.
 6. **Land.** One commit, its corrections as fixups. Push the branch, where the hook runs
-   the gate, and open the pull request that closes the issue. Once every finding is
-   settled, squash it into `main` under the commit's title and body:
+   the gate, and open the pull request that closes the issue. Move the
+   issue to In review. Once `Quality` is green and every finding is settled, squash it
+   into `main` under the commit's title and body:
    `gh pr merge <n> --squash --subject "<title> (#<n>)" --body "<body>"`.
 7. **Close.** One comment on the issue saying what was verified, and move it to Done.
 
