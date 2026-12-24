@@ -18,21 +18,31 @@ the target: what the product is once built. This file is how the work is done.
 5. **The machine's state is always known**: running, frozen or gone. A tool that needs one
    of them refuses in the others.
 6. **A test that cannot fail is not a test.** A new check is seen red once.
+7. **An answer is a fact, and the same fact twice.** The same call on the same frozen
+   machine returns the same bytes. An answer holds what was read or done, never a guess,
+   advice or a summary: no clock, no duration, no generated name.
 
 ## Work
 
-- Straight to `main`, one commit per change, in the least code that does it. No option
-  without a use.
+- A change is made on a branch cut from a fresh `main`: `type/slug`, the issue's number
+  leading the slug (`feat/1-session-start-stop`). Nothing is committed or pushed to `main`.
+- One change is one commit on `main`, in the least code that does it. No option without a
+  use. A correction on the branch is a `git commit --fixup <sha>`.
+- A title is `type: description` or `type(scope): description`. Types: `feat` and `fix`
+  for what a user of the server notices, else `docs`, `test`, `chore`, `refactor`, `ci`.
+  Scopes are the tool groups: `session`, `machine`, `state`, `screen`. The description is
+  imperative and lowercase, at most 100 characters, with no period. A body is five lines at
+  most, and carries no `Co-Authored-By`.
 - The gate is the pre-push hook: tests and `ruff`. Once per clone:
   `git config core.hooksPath .githooks`.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
 - A change to code gets one pass of `python-reviewer` before it is pushed. Each finding is
   fixed, or declined by the owner.
-- Commit subject only: `scope: What it does (#n)`. Scopes: `driver`, `server`, `test`,
-  `docs`, `flow`.
-- Never force-push, rewrite published history, tag or publish a version without the
-  owner's word.
+- The branch is pushed and a pull request opened on the owner's word; it names the issue it
+  closes (`Closes #n`). On their word again it is squashed into `main` under its title.
+- Never force-push, rewrite published history, bypass a hook, tag or publish a version
+  without the owner's word.
 
 ## Backlog
 
