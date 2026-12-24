@@ -24,6 +24,9 @@ the target: what the product is once built. This file is how the work is done.
 
 ## Work
 
+This project runs daneel's flow (`flow@daneel`); its method is the plugin's `method.md`,
+and this file and the project's documents hold only what is this project's own.
+
 - A change is made on a branch cut from a fresh `main`: `type/slug`, the number of its
   issue, when it has one, leading the slug (`feat/1-session-start-stop`). Nothing is
   committed or pushed to `main`.
@@ -35,24 +38,25 @@ the target: what the product is once built. This file is how the work is done.
   imperative, starts in lowercase, is at most 100 characters and ends with no period. A
   body is five lines at most, and carries no `Co-Authored-By`.
 - The gate is the pre-push hook: tests and `ruff`. Once per clone:
-  `git config core.hooksPath .githooks`.
+  `git config core.hooksPath .githooks`. The `Quality` workflow runs the same on GitHub.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
 - Every change gets one pass of `python-reviewer` before it is pushed: code, a script or a
   document. Each finding is fixed, or declined by the owner.
 - The branch is pushed and a pull request opened under the commit's title, naming the
-  issue it closes when it has one (`Closes #n`). Once the gate is green and every finding
-  is settled, the agent squashes it into `main` under that title, with the commit's body
-  and nothing of its fixups. The owner reads no pull request: the review is what stands
-  between a change and `main`.
+  issue it closes when it has one (`Closes #n`). Once the gate and
+  `Quality` are green and every finding is settled, the agent squashes it into `main`
+  under that title, with the commit's body and nothing of its fixups. The owner reads no
+  pull request: the review is what stands between a change and `main`.
 - Never force-push, rewrite published history, bypass a hook, tag or publish a version
-  without the owner's word.
+  without the owner's word. The one exception is the `batch/<date>` tag that ends a batch.
 
 ## Backlog
 
-GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready** may be
-taken from the top, then **In progress** and **Done**. An issue ends with its *Done when*.
-Issues are public, whatever the board is. `/next-issue` takes one from Ready to closed.
+GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready** may
+enter a batch, **Queued** is the batch the owner approved and is taken from the top, then
+**In progress**, **In review** and **Done**. A feature or a bug says its *Done when*.
+Issues are public, whatever the board is. `/next-issue` takes one from Queued to closed.
 
 `README.md` changes only when the target does, never to report progress: what is built and
 what is left is in the issues. No file tells how it came to be; `git log` holds that.
