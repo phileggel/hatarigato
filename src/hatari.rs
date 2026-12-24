@@ -250,7 +250,10 @@ impl Hatari {
     /// Hatari is gone, and what it wrote last may still be in the pipe. The wait is
     /// bounded: a process it left behind would hold the pipe open.
     async fn last_words(&mut self) {
-        let _ = timeout(Duration::from_secs(1), &mut self.collected).await;
+        // Awaited twice, a task that has ended panics.
+        if !self.collected.is_finished() {
+            let _ = timeout(Duration::from_secs(1), &mut self.collected).await;
+        }
     }
 
     async fn fell(&mut self, status: ExitStatus) -> String {
