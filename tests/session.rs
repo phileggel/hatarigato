@@ -52,11 +52,23 @@ touch mem && truncate -s 1M mem
 # save <file> <address> <length>, and load <file> <address>, both in decimal.
 save() {{ tail -c +$(($2 + 1)) mem | head -c "$3" > "$1"; }}
 load() {{ dd if="$1" of=mem bs=1 seek="$2" conv=notrunc 2>&1; }}
+armed=0
+# breakpoint <condition>: taken, unless it is nonsense. `b all` removes them all.
+breakpoint() {{
+    case $1 in
+        all*) armed=0 ;;
+        nonsense*) printf "ERROR in tokenized string:\n'%s'\n ^-invalid name\n" "${{1% :once}}" ;;
+        *) armed=$((armed + 1)); echo "CPU condition breakpoint $armed with 1 condition(s) added:" ;;
+    esac
+}}
+# What the machine does once let go with breakpoints: stop again, or run on when false.
+hit() {{ printf '%s. CPU breakpoint condition(s) matched 1 times.\n' 1; }}
 # The debugger, on stdin, until the machine is let go.
 debugger() {{
     while read -r word what; do
         case $word in
-            e) if [ "$what" = pc ]; then value 0xfc62bc; else value "$what"; fi ;;
+            e) case $what in pc) value 0xfc62bc ;; VBL) value 100 ;; *) value "$what" ;; esac ;;
+            b) breakpoint "$what" ;;
             r) registers ;;
             savebin | loadbin)
                 set -- $(echo "$what" | tr -d '$')
@@ -64,7 +76,7 @@ debugger() {{
                     savebin) save "$1" $((0x$2)) $((0x$3)) ;;
                     loadbin) load "$1" $((0x$2)) ;;
                 esac ;;
-            c) return ;;
+            c) if [ $armed = 0 ] || ! hit; then return; fi ;;
             quit) quit ;;
         esac
     done
@@ -681,5 +693,134 @@ fn hatari_is_found_from_where_the_server_was_started() {
         let mut server = Server::start_in(&hatari.path(""), &[(key, value)]);
         server.handshake();
         server.call("start", hatari.request()).unwrap();
+    }
+}
+
+#[test]
+fn the_machine_runs_until_its_condition_or_its_limit() {
+    let until = json!({"condition": "pc = $fc62bc", "frames": 5});
+    let second = "hit() { printf '%s. CPU breakpoint condition(s) matched 1 times.\\n' 2; }";
+    let both = "hit() { for n in 1 2; do printf '%s. CPU breakpoint condition(s) matched 1 times.\\n' $n; done; }";
+    for (hit, met) in [("", true), (second, false), (both, true)] {
+        let hatari = False::with(SOUND, hit, "exit 0");
+        let mut server = hatari.server();
+        let refused = server.call("run_until", until.clone()).unwrap_err();
+        assert_eq!(refused, "no session is up");
+        server.call("start", hatari.request()).unwrap();
+        let refused = server.call("run_until", until.clone()).unwrap_err();
+        assert_eq!(refused, "the machine is running");
+        server.call("freeze", json!({})).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                server.call("run_until", until.clone()).unwrap(),
+                json!({"state": "frozen", "met": met})
+            );
+            server.call("registers", json!({})).unwrap();
+        }
+        server.call("resume", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_condition_that_is_none_is_refused_and_the_machine_stays() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    for (condition, frames, why) in [
+        (
+            "nonsense = 1",
+            5,
+            "Hatari refuses the condition:\nERROR in tokenized string:\n'nonsense = 1'\n ^-invalid name",
+        ),
+        // Commands of the debugger, and not conditions.
+        ("all", 5, "Hatari refuses the condition"),
+        ("pc = 1 :trace", 5, "the condition holds ':'"),
+        ("pc = 1\nquit", 5, "the condition holds '\\n'"),
+        ("pc = 1", 0, "frames: 0"),
+    ] {
+        let request = json!({"condition": condition, "frames": frames});
+        let refused = server.call("run_until", request).unwrap_err();
+        assert!(refused.starts_with(why), "{condition}: {refused}");
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+/// Send a run whose condition is not met before the test does something else.
+fn run_on(server: &mut Server) {
+    let call = json!({"name": "run_until", "arguments": {"condition": "pc = 1", "frames": 9}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+#[test]
+fn a_cancelled_run_leaves_the_machine_frozen_with_no_breakpoint() {
+    // Left armed, a breakpoint would stop the machine that `resume` lets go.
+    let once = "hit() { [ -n \"$ran\" ] && kill -SEGV $$; ran=1; false; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    run_on(&mut server);
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    server.call("registers", json!({})).unwrap();
+    server.call("resume", json!({})).unwrap();
+}
+
+#[test]
+fn a_client_that_leaves_during_a_run_leaves_no_hatari() {
+    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let mut server = frozen(&hatari);
+    let pid = children(server.child.id())[0];
+    run_on(&mut server);
+    server.close_stdin();
+    assert!(gone(pid));
+    assert_eq!(hatari.sessions(), 0);
+}
+
+#[test]
+fn a_run_longer_than_an_answer_is_waited_for() {
+    // The running machine answers its fifo; the breakpoint matches after 12 seconds.
+    let late = r#"
+hit() {
+    while :; do
+        started=${started:-$(date +%s)}
+        [ $(($(date +%s) - started)) -ge 12 ] && break
+        [ -n "$asked" ] || { read -r _ _ asked <&3; value "$asked"; }
+    done
+    echo "1. CPU breakpoint condition(s) matched 1 times."
+}"#;
+    let hatari = False::with(SOUND, late, "exit 0");
+    let mut server = frozen(&hatari);
+    let until = json!({"condition": "pc = 1", "frames": 9});
+    assert_eq!(
+        server.call("run_until", until).unwrap(),
+        json!({"state": "frozen", "met": true})
+    );
+}
+
+#[test]
+fn a_run_stopped_by_hand_or_by_a_dead_machine_is_told() {
+    for (hit, why, left) in [
+        ("hit() { :; }", "the debugger was opened by hand", true),
+        (
+            "hit() { sleep 60; }",
+            "Hatari does not answer. The session is ended",
+            false,
+        ),
+        (
+            "hit() { kill -SEGV $$; }",
+            "Hatari ended on its own: signal 11",
+            false,
+        ),
+    ] {
+        let hatari = False::with(SOUND, hit, "exit 0");
+        let mut server = frozen(&hatari);
+        let until = json!({"condition": "pc = 1", "frames": 9});
+        let refused = server.call("run_until", until).unwrap_err();
+        assert!(refused.starts_with(why), "{refused}");
+        assert_eq!(server.call("registers", json!({})).is_ok(), left);
     }
 }

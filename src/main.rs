@@ -102,6 +102,24 @@ struct Written {
     length: usize,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunRequest {
+    /// A breakpoint condition of Hatari's debugger, such as `pc = $fc0030`,
+    /// `( $4ba ).l > 1000 && d0 = 1`, or `( $4ba ).l ! ( $4ba ).l` for a value that changes.
+    condition: String,
+    /// How many frames of the machine to run at most, 1 to 65535. An ST shows 50 a second,
+    /// 60 or 71 in some modes.
+    frames: u16,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Ran {
+    state: State,
+    /// Whether the condition was met. If not, the machine is frozen at the limit.
+    met: bool,
+}
+
 fn address(told: &str) -> Result<u32, String> {
     told.strip_prefix("0x")
         .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -236,6 +254,31 @@ impl Hatarigato {
         over(&mut session, done)?;
         Ok(Json(Now {
             state: State::Running,
+        }))
+    }
+
+    /// Let the frozen machine run until a condition is met, or for a number of frames. It is
+    /// frozen again there, and no breakpoint is left.
+    #[tool]
+    async fn run_until(
+        &self,
+        Parameters(request): Parameters<RunRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Ran>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = tokio::select! {
+            done = hatari.run_until(&request.condition, request.frames) => done,
+            // The machine is left as it was found: frozen.
+            () = context.ct.cancelled() => {
+                hatari.halt().await.and(Err("cancelled".into()))
+            }
+        };
+        let met = over(&mut session, done)?;
+        Ok(Json(Ran {
+            state: State::Frozen,
+            met,
         }))
     }
 

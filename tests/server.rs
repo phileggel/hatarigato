@@ -28,6 +28,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
             "read_memory",
             "registers",
             "resume",
+            "run_until",
             "start",
             "stop",
             "write_memory"

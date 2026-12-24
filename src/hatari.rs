@@ -56,6 +56,9 @@ pub enum Machine {
 /// What Hatari writes when a breakpoint opens its debugger.
 const MATCHED: &str = "CPU breakpoint condition(s) matched";
 
+/// What it writes when it takes a breakpoint.
+const TAKEN: &str = "condition(s) added:";
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -265,13 +268,16 @@ impl Hatari {
 
     /// What Hatari wrote from a point on, once it has written the value of the marker.
     async fn answer(&mut self, from: usize, marker: u32) -> Result<String, Silence> {
-        // To the end of the line: its tail would open the answer to the next command.
-        let value = format!("#{marker} (dec), ${marker:x} (hex)\n");
+        self.written(from, &[&value(marker)]).await
+    }
+
+    /// What Hatari wrote from a point on, once one of the signs is in it.
+    async fn written(&mut self, from: usize, signs: &[&str]) -> Result<String, Silence> {
         let waited = async {
             loop {
                 let more = self.output.more.notified();
                 let text = self.output.since(from);
-                if text.contains(&value) {
+                if signs.iter().any(|sign| text.contains(sign)) {
                     return Ok(text);
                 }
                 tokio::select! {
@@ -317,6 +323,98 @@ impl Hatari {
         self.answered(asked, from, marker).await?;
         self.frozen = false;
         Ok(())
+    }
+
+    /// Let the frozen machine run until a condition is met, or for so many frames, and say
+    /// whether it was met. The machine is frozen again, and no breakpoint is left.
+    pub async fn run_until(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
+        // A colon opens an option of the breakpoint, and a line is one command.
+        if let Some(held) = condition.chars().find(|c| *c == ':' || c.is_control()) {
+            return Err(format!("the condition holds {held:?}, which none can"));
+        }
+        if frames == 0 {
+            return Err("frames: 0 leaves the machine no time to run".into());
+        }
+        let done = self.run(condition, frames).await;
+        // One that failed may have lost Hatari, and has said so.
+        if self.frozen && !self.ended() {
+            self.ask("b all").await?;
+        }
+        done
+    }
+
+    async fn run(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
+        // The breakpoints are numbered from 1, once none is left.
+        self.ask("b all").await?;
+        let command = format!("b {condition} :once");
+        let told = self.ask(&command).await?;
+        if !told.contains(TAKEN) {
+            let said: Vec<&str> = told
+                .lines()
+                // What was asked is written back, before what is said of it.
+                .filter(|line| !line.ends_with(&command) && !line.starts_with("= %"))
+                .collect();
+            return Err(format!(
+                "Hatari refuses the condition:\n{}",
+                said.join("\n")
+            ));
+        }
+        let told = self.ask("e VBL").await?;
+        let Some(now) = decimal(&told) else {
+            let why = format!("the frame cannot be read in:\n{told}");
+            return Err(self.lost(&why).await);
+        };
+        let last = now + u64::from(frames) - 1;
+        let told = self.ask(&format!("b VBL > {last} :once")).await?;
+        if !told.contains(TAKEN) {
+            let why = format!("Hatari refuses the limit:\n{told}");
+            return Err(self.lost(&why).await);
+        }
+
+        let from = self.output.end();
+        self.frozen = false;
+        if !self.write("c").await {
+            return Err(self.unasked().await);
+        }
+        // A run can be long: a machine that answers its fifo is still running.
+        let told = loop {
+            match self.written(from, &[MATCHED]).await {
+                Ok(told) => break told,
+                Err(Silence::Ended(status)) => return Err(self.fell(status).await),
+                Err(Silence::Mute) => {}
+            }
+            // Its debugger answers instead when it was opened by hand, from the window.
+            let (runs, stopped) = (self.marker(), self.marker());
+            let asked = self.write(&format!("e {stopped}")).await
+                && self.send(&format!("hatari-debug e {runs}")) == Ok(true);
+            if !asked {
+                return Err(self.unasked().await);
+            }
+            let signs = [MATCHED, &value(runs), &value(stopped)];
+            match self.written(from, &signs).await {
+                Ok(told) if told.contains(MATCHED) || told.contains(&value(runs)) => {}
+                Ok(_) => {
+                    self.frozen = true;
+                    return Err("the debugger was opened by hand before the condition was \
+                                met: the machine is frozen there"
+                        .into());
+                }
+                Err(Silence::Ended(status)) => return Err(self.fell(status).await),
+                Err(Silence::Mute) => return Err(self.lost("Hatari does not answer").await),
+            }
+        };
+        self.frozen = true;
+        // Both can match at once.
+        let first = format!("1. {MATCHED}");
+        Ok(told.lines().any(|line| line.starts_with(&first)))
+    }
+
+    /// Freeze a machine left in the middle of a run, and leave it no breakpoint.
+    pub async fn halt(&mut self) -> Result<(), String> {
+        if !self.frozen {
+            self.freeze().await?;
+        }
+        self.ask("b all").await.map(drop)
     }
 
     /// The registers of the frozen machine.
@@ -412,22 +510,22 @@ impl Hatari {
     }
 
     async fn answered(&mut self, asked: bool, from: usize, marker: u32) -> Result<String, String> {
-        // One that could not be asked may just have ended: then it is told as such.
-        let silence = if asked {
-            match self.answer(from, marker).await {
-                Ok(text) => return Ok(text),
-                Err(silence) => silence,
-            }
-        } else {
-            let ended = timeout(Duration::from_secs(1), self.child.wait()).await;
-            ended.map_or(Silence::Mute, |status| {
-                status.map_or(Silence::Mute, Silence::Ended)
-            })
-        };
-        Err(match silence {
-            Silence::Ended(status) => self.fell(status).await,
-            Silence::Mute => self.lost("Hatari does not answer").await,
-        })
+        if !asked {
+            return Err(self.unasked().await);
+        }
+        match self.answer(from, marker).await {
+            Ok(text) => Ok(text),
+            Err(Silence::Ended(status)) => Err(self.fell(status).await),
+            Err(Silence::Mute) => Err(self.lost("Hatari does not answer").await),
+        }
+    }
+
+    /// Why Hatari could not be asked: it may just have ended, and is then told as such.
+    async fn unasked(&mut self) -> String {
+        match timeout(Duration::from_secs(1), self.child.wait()).await {
+            Ok(Ok(status)) => self.fell(status).await,
+            _ => self.lost("Hatari does not answer").await,
+        }
     }
 
     /// End a Hatari that can no longer be trusted, and say why.
@@ -582,6 +680,20 @@ fn registers(told: &str, pc: &str) -> Option<Registers> {
         pc: hexadecimal(pc, 8)?,
         sr: hexadecimal(sr, 4)?,
     })
+}
+
+/// How the debugger writes the value of a marker, to the end of the line: its tail would
+/// open the answer to the next command.
+fn value(marker: u32) -> String {
+    format!("#{marker} (dec), ${marker:x} (hex)\n")
+}
+
+/// The first number in what the debugger answers to `e`.
+fn decimal(told: &str) -> Option<u64> {
+    let digits = told
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('#'))?;
+    digits.parse().ok()
 }
 
 fn hexadecimal(digits: &str, width: usize) -> Option<String> {
@@ -801,5 +913,26 @@ mod tests {
         let why = run(&mut hatari, "$2e $7c 0 0 0 1 $3f 0").await.unwrap_err();
         assert!(why.starts_with("Hatari does not answer"), "{why}");
         assert!(why.contains("Halt dialog"), "{why}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_run_leaves_no_breakpoint_however_it_ends() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        assert!(hatari.run_until("pc > 0", 5).await.unwrap());
+        assert!(!hatari.run_until("pc = 1", 5).await.unwrap());
+        hatari.run_until("nonsense = 1", 5).await.unwrap_err();
+        let none = "No conditional CPU breakpoints";
+        assert!(hatari.ask("b").await.unwrap().contains(none));
+
+        // Dropped on its way, as a cancelled call is.
+        let run = hatari.run_until("pc = 1", 500);
+        timeout(Duration::from_millis(300), run).await.unwrap_err();
+        assert!(!hatari.frozen);
+        hatari.halt().await.unwrap();
+        assert!(hatari.ask("b").await.unwrap().contains(none));
+        hatari.registers().await.unwrap();
+        hatari.resume().await.unwrap();
     }
 }
