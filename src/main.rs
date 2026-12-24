@@ -1,4 +1,5 @@
 mod hatari;
+mod script;
 
 use std::error::Error;
 use std::io;
@@ -127,6 +128,19 @@ struct StateRequest {
     file: PathBuf,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScriptRequest {
+    /// The text of the script.
+    script: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Returned {
+    /// What the script returned. An empty table is a list.
+    returned: serde_json::Value,
+}
+
 #[derive(Serialize, JsonSchema)]
 struct Kept {
     file: PathBuf,
@@ -138,6 +152,10 @@ fn address(told: &str) -> Result<u32, String> {
         .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u32::from_str_radix(digits, 16).ok())
         .ok_or_else(|| format!("{told:?} is no address: 0x and hexadecimal digits are needed"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn bytes(told: &str) -> Result<Vec<u8>, String> {
@@ -164,8 +182,8 @@ struct Now {
     state: State,
 }
 
-/// Refuse unless a session is up, with its machine in the state a tool needs.
-async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String> {
+/// Refuse unless a session is up.
+async fn up(session: &mut Option<Hatari>) -> Result<(), String> {
     let Some(hatari) = session else {
         return Err("no session is up".into());
     };
@@ -173,10 +191,29 @@ async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String
         *session = None;
         return Err(why);
     }
-    match (hatari.frozen, frozen) {
+    Ok(())
+}
+
+/// Refuse unless a session is up, with its machine in the state a tool needs.
+async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String> {
+    up(session).await?;
+    match (session.as_ref().unwrap().frozen, frozen) {
         (true, false) => Err("the machine is frozen".into()),
         (false, true) => Err("the machine is running".into()),
         _ => Ok(()),
+    }
+}
+
+async fn run_until(
+    hatari: &mut Hatari,
+    condition: &str,
+    frames: u16,
+    context: &RequestContext<RoleServer>,
+) -> Result<bool, String> {
+    tokio::select! {
+        done = hatari.run_until(condition, frames) => done,
+        // The machine is left as it was found: frozen.
+        () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
     }
 }
 
@@ -281,18 +318,37 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
-        let done = tokio::select! {
-            done = hatari.run_until(&request.condition, request.frames) => done,
-            // The machine is left as it was found: frozen.
-            () = context.ct.cancelled() => {
-                hatari.halt().await.and(Err("cancelled".into()))
-            }
-        };
+        let done = run_until(hatari, &request.condition, request.frames, &context).await;
         let met = over(&mut session, done)?;
         Ok(Json(Ran {
             state: State::Frozen,
             met,
         }))
+    }
+
+    /// Run a Lua 5.4 script on the session, in one call, and answer what it returns: a value, a
+    /// list, or a table with names for keys.
+    ///
+    /// It has `freeze()`, `resume()`, `registers()`, `hardware()`, `run_until(condition,
+    /// frames)`, `read_memory(address, length)` and `write_memory(address, bytes)`, which do
+    /// what the tools do. There an address is a number, bytes are a string for `string.unpack`,
+    /// `registers()` has the numbers `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, `hardware()` has
+    /// each value by its address, and `run_until` returns whether the condition was met.
+    ///
+    /// It has the `string`, `table` and `math` libraries, without `math.random`, and neither
+    /// files nor `print`, `pcall` or `setmetatable`. The first call that is refused ends it. One
+    /// that takes too long, too much memory, more than 10000 calls or 65535 frames is stopped,
+    /// and what it did to the machine stays. It returns at most 1 MiB, and no table or function
+    /// where a text is needed.
+    #[tool]
+    async fn script(
+        &self,
+        Parameters(request): Parameters<ScriptRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Returned>, String> {
+        let mut session = self.session.lock().await;
+        let returned = script::run(&mut session, &request.script, &context).await?;
+        Ok(Json(Returned { returned }))
     }
 
     /// Save the whole state of the frozen machine, its floppy included, to a new file. One
@@ -369,7 +425,7 @@ impl Hatarigato {
         let bytes = over(&mut session, done)?;
         Ok(Json(Memory {
             address: format!("0x{address:08x}"),
-            bytes: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            bytes: hex(&bytes),
         }))
     }
 
@@ -405,6 +461,9 @@ impl ServerHandler for Hatarigato {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(script::ARGUMENT) {
+        script::process();
+    }
     log();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

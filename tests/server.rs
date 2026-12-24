@@ -32,11 +32,20 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
             "resume",
             "run_until",
             "save_state",
+            "script",
             "start",
             "stop",
             "write_memory"
         ]
     );
+    // Some clients refuse the whole list for a property whose schema is a mere `true`.
+    for tool in tools.as_array().unwrap() {
+        for schema in [&tool["inputSchema"], &tool["outputSchema"]] {
+            for (name, one) in schema["properties"].as_object().into_iter().flatten() {
+                assert!(one.is_object(), "{name}: {tool}");
+            }
+        }
+    }
 }
 
 #[test]
