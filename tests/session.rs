@@ -48,7 +48,14 @@ registers() {{
     echo "00fc62bc 0801 0005                btst.l #\$0005,d1"
     echo "Next PC: 00fc62c0"
 }}
-touch mem && truncate -s 1M mem
+mfp() {{
+    for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
+        "Interrupt A Pending" "Interrupt B Pending" "Interrupt A In-Service" \
+        "Interrupt B In-Service" "Interrupt A Mask" "Interrupt B Mask" "Vector" \
+        "Timer A Control" "Timer B Control" "Timer C/D Control" "Timer A Data" \
+        "Timer B Data" "Timer C Data" "Timer D Data"; do echo "$name:    0xc0"; done
+}}
+touch mem && truncate -s 16M mem
 # save <file> <address> <length>, and load <file> <address>, both in decimal.
 save() {{ tail -c +$(($2 + 1)) mem | head -c "$3" > "$1"; }}
 load() {{ dd if="$1" of=mem bs=1 seek="$2" conv=notrunc 2>&1; }}
@@ -70,6 +77,7 @@ debugger() {{
             e) case $what in pc) value 0xfc62bc ;; VBL) value 100 ;; *) value "$what" ;; esac ;;
             b) breakpoint "$what" ;;
             r) registers ;;
+            info) mfp ;;
             savebin | loadbin)
                 set -- $(echo "$what" | tr -d '$')
                 case $word in
@@ -822,5 +830,59 @@ fn a_run_stopped_by_hand_or_by_a_dead_machine_is_told() {
         let refused = server.call("run_until", until).unwrap_err();
         assert!(refused.starts_with(why), "{refused}");
         assert_eq!(server.call("registers", json!({})).is_ok(), left);
+    }
+}
+
+#[test]
+fn the_hardware_is_read_only_while_frozen_and_on_a_machine_it_is_known_for() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    let mut hardware = |request: Value, freeze: bool| {
+        server.call("start", request).unwrap();
+        if freeze {
+            server.call("freeze", json!({})).unwrap();
+        }
+        let read = server.call("hardware", json!({}));
+        server.call("stop", json!({})).unwrap();
+        read
+    };
+    let mut request = hatari.request();
+    assert_eq!(
+        hardware(request.clone(), false).unwrap_err(),
+        "the machine is running"
+    );
+    for machine in ["st", "megast"] {
+        request["machine"] = json!(machine);
+        let read = hardware(request.clone(), true).unwrap();
+        let read = read["registers"].as_array().unwrap();
+        assert_eq!(read.len(), 39);
+        let last = json!({"address": "0x00fffa25", "name": "timer D reload", "value": "0xc0"});
+        assert_eq!(read[38], last);
+    }
+    for machine in ["ste", "megaste", "tt", "falcon"] {
+        request["machine"] = json!(machine);
+        let refused = hardware(request.clone(), true).unwrap_err();
+        assert!(refused.contains("only on an ST or a Mega ST"), "{refused}");
+    }
+}
+
+#[test]
+fn hardware_that_hatari_does_not_tell_whole_is_refused() {
+    for (fault, why) in [
+        (
+            "mfp() { echo 'Active Edge: 0x00'; }",
+            "\"Data Direction\" cannot be read in:",
+        ),
+        (
+            "mfp() { echo 'Active Edge: 0x100'; }",
+            "\"Active Edge\" cannot be read in:",
+        ),
+        ("save() { :; }", "nothing was read"),
+    ] {
+        let hatari = False::with(SOUND, fault, "exit 0");
+        let mut server = frozen(&hatari);
+        let refused = server.call("hardware", json!({})).unwrap_err();
+        assert!(refused.starts_with(why), "{refused}");
+        server.call("registers", json!({})).unwrap();
     }
 }
