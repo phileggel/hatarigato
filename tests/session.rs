@@ -251,7 +251,7 @@ fn a_hatari_that_dies_is_reported_once_with_its_log() {
         let pid = children(server.child.id())[0];
         // SAFETY: the process is this test's own.
         unsafe { libc::kill(pid as i32, libc::SIGSEGV) };
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(gone(pid));
         let died = server.call(tool, hatari.request()).unwrap_err();
         assert!(
             died.starts_with("Hatari ended on its own: signal 11. The end of its log:\n"),
