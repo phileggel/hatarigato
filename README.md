@@ -24,7 +24,7 @@ beside the script: without it, the script alone replays nothing.
 | Session | start, with a floppy image; stop; freeze; resume; a Lua script that does many of these calls in one |
 | Machine | read and write memory; registers; how the hardware is set, on an ST or a Mega ST; run to a breakpoint; press a key |
 | State | save; load |
-| Screen | an exact capture, rebuilt from video memory |
+| Screen | an exact capture, rebuilt from video memory, in low resolution on an ST or a Mega ST |
 
 It knows Hatari and the Atari ST, and no game.
 
