@@ -1,27 +1,16 @@
 """Hatari session control over the command FIFO.
 
 An Emulator speaks to one Hatari process: debugger commands (breakpoints,
-savebin, state save/load), screenshots, and exact framebuffer
-capture through the video base registers.
+savebin), key presses and floppy changes.
 """
 
 import errno
 import os
-import tempfile
 import time
-from pathlib import Path
-
-from . import screen
-
-# The final chunk of a PNG: a zero-length IEND and its constant CRC. Its
-# presence is what says the file is complete rather than merely open.
-PNG_END = b"IEND\xae\x42\x60\x82"
 
 # How long `send` waits for something to be reading the fifo before it
-# refuses. The open is the only unbounded wait in this file — every read
-# below carries a deadline of its own — and opening a fifo for writing
-# blocks until a reader arrives, so without a bound an
-# emulator that is gone hangs its caller for ever.
+# refuses. Opening a fifo for writing blocks until a reader arrives, so
+# without a bound an emulator that is gone hangs its caller for ever.
 #
 # Hatari 2.6.1 opens the fifo `O_RDONLY | O_NONBLOCK` and holds it for its whole
 # life, so an open answers in microseconds either way. The retry covers a build
@@ -30,11 +19,8 @@ SEND_TIMEOUT = 2.0
 
 
 class Emulator:
-    def __init__(self, shots_dir, fifo="/tmp/hatarigato-fifo",
-                 log="/tmp/hatarigato.log"):
-        self.shots = Path(shots_dir)
+    def __init__(self, fifo="/tmp/hatarigato-fifo"):
         self.fifo = fifo
-        self.log = Path(log)
 
     def send(self, *lines):
         """Writes every line in ONE open of the fifo.
@@ -55,8 +41,7 @@ class Emulator:
         never come. One wait remains and is not this one's to bound: a
         reader still holding the fifo but no longer draining it blocks the
         write once 64K of unread commands have queued, which is a wedged
-        emulator rather than a departed one, and every read below fails on
-        its own deadline long before that many batches are sent."""
+        emulator rather than a departed one."""
         fd = self._fifo_writer()
         # Blocking for the write itself. O_NONBLOCK is how the open reports
         # a departed reader, and a non-blocking write is free to come back
@@ -159,229 +144,3 @@ class Emulator:
         symbol, gemdos every OS call (which is how overlay loading shows
         itself), io_all every hardware access. `trace none` stops."""
         self.debug("trace %s" % what)
-
-    def screenshot(self, name):
-        """A PNG of the window at `shots/<name>.png`, named by Hatari itself.
-
-        `hatari-shortcut screenshot` is on the 2.6 deprecation list and
-        cannot say where the file went: it writes `grabNNNN.png` into the
-        screenshot directory, so finding it means diffing a glob before and
-        after and renaming whatever is new, and anything else writing a
-        `grab*.png` in that window wins the race. `hatari-debug screenshot
-        <path>` names the file, which removes the race rather than
-        narrowing it.
-
-        The path is unchanged for a caller, but this **needs Hatari 2.3.0**
-        (2020-11-28), where the debugger gained `screenshot`. Verified on
-        2.4.1 and 2.6.1; below 2.3.0 the command is unrecognised and the
-        poll below times out blaming the emulator for a version problem.
-        """
-        target = self.shots / (name + ".png")
-        if target.exists():
-            # Before, not after: the poll cannot tell a fresh capture from
-            # last one still lying there, and would hand back a stale
-            # frame as evidence.
-            target.unlink()
-        # The debugger splits its command line on whitespace, so it rejects
-        # a path with a space outright. Spool through a name that has none
-        # rather than lose screenshots taken under such a path.
-        spool = None
-        if " " in str(target):
-            spool = Path(tempfile.gettempdir()) / ("hatarigato-shot-%d.png"
-                                                   % os.getpid())
-        self.debug("screenshot %s" % (spool or target))
-        for _ in range(50):
-            # The name appears when Hatari opens the file and the size is
-            # nonzero well before it is finished, so wait for the chunk
-            # that only exists once the PNG is complete.
-            written = spool or target
-            if written.exists() and written.read_bytes()[-8:] == PNG_END:
-                if spool:
-                    os.replace(spool, target)
-                return target
-            time.sleep(0.1)
-        raise RuntimeError("no screenshot appeared at %s" % (spool or target))
-
-    @staticmethod
-    def base_of(regs):
-        """The screen base from a $FF8200 dump.
-
-        The one place that decodes it: the guard in `_assemble` recomputes
-        the base through this too.
-
-        $FF8201 high, $FF8203 mid. NOT byte 5 — that is $FF8205, the video
-        address *counter*, which tracks the beam and shifts the base by its
-        high byte on any screen above 64K. The STE's base-low is byte 13
-        ($FF820D), deliberately unread: no ST needs it and no STE capture
-        has been measured.
-        """
-        return (regs[1] << 16) | (regs[3] << 8)
-
-    def _debugger_dir(self):
-        """A directory safe to name in a debugger command.
-
-        The debugger splits its command line on whitespace and rejects a
-        path with a space, so a directory that has one is spooled around.
-        """
-        if " " not in str(self.shots):
-            self.shots.mkdir(parents=True, exist_ok=True)
-            return self.shots
-        spool = Path(tempfile.gettempdir()) / ("hatarigato-cap-%d" % os.getpid())
-        spool.mkdir(parents=True, exist_ok=True)
-        return spool
-
-    def _video_base(self):
-        """Where the bitmap is, read before a capture can name it.
-
-        Not atomic — but every capture re-reads the registers inside its
-        own stopped window, so a base that moved is detected rather than
-        silently producing a frame from the wrong buffer.
-        """
-        probe = self._debugger_dir() / ".video-regs.bin"
-        probe.unlink(missing_ok=True)
-        self.savebin(probe, 0xFF8200, 0x10)
-        for _ in range(50):
-            if probe.exists() and probe.stat().st_size >= 0x10:
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("could not read the video base registers")
-        regs = probe.read_bytes()
-        return self.base_of(regs)
-
-    SIZES = {"regs.bin": 0x10, "frame.bin": 0x7D00, "pal.bin": 0x22}
-    # The shifter mode byte, at the far end of the palette dump: the
-    # palette is $FF8240..$FF825F and $FF8260 is the next byte after it,
-    # so two extra bytes carry it and `planar_to_indexed` reads only the
-    # sixteen words in front.
-    MODE = 0x20
-    MODES = {0: "low", 1: "medium", 2: "high"}
-
-    def _arm(self, out_name, base, condition):
-        """A breakpoint that captures a whole frame while stopped.
-
-        `:trace :file` runs the file's commands on hit and continues
-        WITHOUT entering the debugger, so it needs no terminal — and the
-        machine is stopped for the whole file. Measured delta across the
-        32000-byte dump is zero ticks, against 97 for the same three
-        reads sent down the fifo.
-        """
-        stamp = self._debugger_dir() / (out_name + ".parts")
-        stamp.mkdir(parents=True, exist_ok=True)
-        want = {n: stamp / n for n in ("regs.bin", "frame.bin", "pal.bin")}
-        for q in want.values():
-            q.unlink(missing_ok=True)
-        cmds = stamp / "capture.txt"
-        cmds.write_text(
-            "savebin %s $ff8200 $10\n" % want["regs.bin"]
-            + "savebin %s $%x $7d00\n" % (want["frame.bin"], base)
-            + "savebin %s $ff8240 $22\n" % want["pal.bin"]
-            + "c\n")
-        self.debug("b %s :once :trace :file %s" % (condition, cmds))
-        return want
-
-    def _await(self, want, condition, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            # Size, not existence: the name appears when Hatari opens the
-            # file, and a short frame.bin raises IndexError out of
-            # planar_to_indexed with nothing naming the cause.
-            if all(q.exists() and q.stat().st_size >= self.SIZES[n]
-                   for n, q in want.items()):
-                return
-            time.sleep(0.1)
-        # No version in this message: every debugger feature `_arm` sends
-        # is older than the newest option `launch` passes, so a build that
-        # got this far has all of them and a timeout is never a version.
-        raise RuntimeError(
-            "no capture after %.0fs — condition %r never matched, or the "
-            "breakpoint never fired. A VBL already gone past never matches: "
-            "ask for a later one." % (timeout, condition))
-
-    def _assemble(self, want, out_name, base):
-        shot = want["regs.bin"].read_bytes()
-        taken = self.base_of(shot)
-        if taken != base:
-            raise RuntimeError(
-                "the video base moved between planning the capture and "
-                "taking it ($%06X -> $%06X), so the bitmap is from the "
-                "wrong buffer. Retry, or pin the moment with at=."
-                % (base, taken))
-        pal = want["pal.bin"].read_bytes()
-        # `screen.py` converts four interleaved bitplanes at 320x200, and
-        # nothing downstream can tell that from two planes or one: a
-        # medium-res or mono screen yields 64000 plausible indices.
-        mode = pal[self.MODE] & 3
-        if mode != 0:
-            raise RuntimeError(
-                "the machine is in %s resolution ($FF8260 = %d) and this "
-                "reads four bitplanes at 320x200, so the frame would be "
-                "64000 indices of nothing. Capture a low-resolution screen."
-                % (self.MODES.get(mode, "an unknown"), mode))
-        pixels, palette = screen.planar_to_indexed(
-            want["frame.bin"].read_bytes(), pal)
-        raw = self.shots / (out_name + ".idx")
-        screen.write_idx(raw, pixels, palette)
-        return raw
-
-    def grab_frame(self, out_name, at=None, timeout=20.0):
-        """An indexed frame, all of it taken at one instant.
-
-        One breakpoint, three reads, one instant. Sending three separate
-        `savebin`s down the fifo does not work: the machine does not stop
-        for a fifo command, so the reads land up
-        to 97 ticks apart, about 24 frames at 50 Hz. On a screen that holds
-        still every read returns the same thing, which is what makes the
-        defect invisible; on a moving screen the result is a frame that
-        never existed.
-
-        So the reads are handed to a breakpoint instead. `:trace :file`
-        runs a command file on hit and continues *without* entering the
-        debugger, so it needs no terminal, and the machine is stopped for
-        the whole file: measured delta across the 32000-byte dump is zero
-        ticks, against 97 over the fifo.
-
-        `at` is the breakpoint condition and so decides *when*:
-
-            emu.grab_frame("title")                  atomic, but unpinned
-            emu.grab_frame("title", at="VBL = 900")  a chosen frame
-            emu.grab_frame("f", at="VBL = 900 && LineCycles = 5")
-        """
-        base = self._video_base()
-        condition = at or "pc > 0"
-        want = self._arm(out_name, base, condition)
-        self._await(want, condition, timeout)
-        return self._assemble(want, out_name, base)
-
-    def grab_sequence(self, out_name, vbls, timeout=30.0):
-        """One exact frame per VBL, as `<out_name>-<vbl>.idx`.
-
-        Every breakpoint is armed **before any of them fires**, which is
-        the only way consecutive frames work: arming one costs about half
-        a second, and the machine runs 25 VBLs in that time, so a capture
-        loop that armed them one at a time would ask for frames that had
-        already gone past. The emulator then walks through them in order.
-
-        An animation is capturable this way, but know what it is: not a
-        recording. Each frame is exact indices, atomic, and labelled with
-        the VBL that produced it — which is what a diff needs and a
-        recording cannot give, because Hatari's AVI frames are 832x552
-        with borders rather than the 320x200 indexed contract.
-
-        So: the AVI recorder to *watch* a sequence and find where it
-        diverges, this to pin those moments and compare them.
-
-            emu.grab_sequence("walk", range(900, 910))
-
-        Every VBL must still be ahead of the emulator.
-        """
-        vbls = list(vbls)
-        base = self._video_base()
-        armed = [(vbl, "%s-%06d" % (out_name, vbl)) for vbl in vbls]
-        pending = [(vbl, name, self._arm(name, base, "VBL = %d" % vbl))
-                   for vbl, name in armed]
-        out = []
-        for vbl, name, want in pending:
-            self._await(want, "VBL = %d" % vbl, timeout)
-            out.append((vbl, self._assemble(want, name, base)))
-        return out

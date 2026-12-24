@@ -6,44 +6,19 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from hatarigato import hatari
 
-PNG = b"\x89PNG\r\n\x1a\n" + bytes(8) + hatari.PNG_END
-
 
 class Recorder(hatari.Emulator):
-    """Records what goes down the fifo, and writes the files it names."""
+    """Records what goes down the fifo."""
 
-    def __init__(self, tmp):
-        super().__init__(shots_dir=tmp / "shots")
-        self.shots.mkdir(parents=True, exist_ok=True)
+    def __init__(self):
+        super().__init__()
         self.sent = []
-        self.writes = True
-        self.armed_at_first_wait = None
-
-    def _await(self, want, condition, timeout):
-        if self.armed_at_first_wait is None:
-            self.armed_at_first_wait = sum(" :file " in s for s in self.sent)
-        return super()._await(want, condition, timeout)
 
     def send(self, *lines):
         self.sent.extend(lines)
-        for line in lines if self.writes else ():
-            if line.startswith("hatari-debug screenshot "):
-                Path(line.split(" ", 2)[2]).write_bytes(PNG)
-            if line.startswith("hatari-debug savebin "):
-                self.dump(line.split(" ", 1)[1])
-            if " :file " in line:
-                recipe = Path(line.split(" :file ", 1)[1]).read_text()
-                for cmd in recipe.splitlines():
-                    if cmd.startswith("savebin"):
-                        self.dump(cmd)
-
-    def dump(self, cmd):
-        _, path, _, length = cmd.split()
-        Path(path).write_bytes(bytes(int(length.lstrip("$"), 16)))
 
 
 class Case(unittest.TestCase):
@@ -56,7 +31,7 @@ class Case(unittest.TestCase):
 class TestCommands(Case):
     def setUp(self):
         super().setUp()
-        self.emu = Recorder(self.tmp)
+        self.emu = Recorder()
 
     def test_symbols_offsets_are_positional(self):
         self.emu.symbols("a.sym", text=0x11E00)
@@ -67,81 +42,12 @@ class TestCommands(Case):
         with self.assertRaisesRegex(ValueError, "text, data"):
             self.emu.symbols("a.sym", bss=1)
 
-    def test_screenshot_never_returns_a_stale_file(self):
-        old = self.emu.shots / "f.png"
-        old.write_bytes(PNG)
-        self.emu.writes = False
-        with mock.patch.object(hatari.time, "sleep"):
-            with self.assertRaises(RuntimeError):
-                self.emu.screenshot("f")
-        self.assertFalse(old.exists())
-
-    def test_screenshot_waits_for_the_whole_file(self):
-        self.emu.writes = False
-        target = self.emu.shots / "f.png"
-        steps = iter([PNG[:-4], PNG[:-4], PNG])
-        with mock.patch.object(hatari.time, "sleep",
-                               lambda _: target.write_bytes(next(steps))):
-            self.assertEqual(self.emu.screenshot("f").read_bytes(), PNG)
-
-    def test_path_with_a_space_is_spooled(self):
-        self.emu.shots = self.tmp / "with space"
-        self.emu.shots.mkdir()
-        self.assertTrue(self.emu.screenshot("f").exists())
-        self.assertNotIn(" ", self.emu.sent[-1].split(" ", 2)[2])
-        self.assertNotIn(" ", str(self.emu._debugger_dir()))
-
-
-class TestCapture(Case):
-    BASE = 0x0F8000
-    # $FF8205 and $FF8207 are the beam's counter, and not the base.
-    REGS = bytes([0, 0x0F, 0, 0x80, 0, 0x0F, 0, 0x42] + [0] * 8)
-
-    def parts(self, emu, regs=REGS, mode=0):
-        want = emu._arm("cap", self.BASE, "VBL = 900")
-        want["regs.bin"].write_bytes(regs)
-        want["pal.bin"].write_bytes(bytes(32) + bytes([mode, 0]))
-        return want
-
-    def test_one_breakpoint_reads_everything(self):
-        emu = Recorder(self.tmp)
-        emu._arm("cap", self.BASE, "VBL = 900")
-        self.assertIn("b VBL = 900 :once :trace :file ", emu.sent[-1])
-        recipe = Path(emu.sent[-1].split(" :file ", 1)[1]).read_text()
-        self.assertEqual(recipe.count("savebin"), 3)
-        self.assertIn("$ff8240 $22", recipe)
-        self.assertTrue(recipe.endswith("\nc\n"))
-
-    def test_base_ignores_the_video_counter(self):
-        emu = Recorder(self.tmp)
-        self.assertTrue(emu._assemble(self.parts(emu), "f", self.BASE).exists())
-
-    def test_moved_base_is_refused(self):
-        emu = Recorder(self.tmp)
-        with self.assertRaisesRegex(RuntimeError, "wrong buffer"):
-            emu._assemble(self.parts(emu, bytes(16)), "f", self.BASE)
-
-    def test_only_low_resolution_is_converted(self):
-        emu = Recorder(self.tmp)
-        for mode in (1, 2, 3):
-            with self.assertRaisesRegex(RuntimeError, "resolution"):
-                emu._assemble(self.parts(emu, mode=mode), "f", self.BASE)
-        # Only bits 0 and 1 are the mode.
-        emu._assemble(self.parts(emu, mode=0xFC), "f", self.BASE)
-
-    def test_sequence_arms_all_before_waiting(self):
-        emu = Recorder(self.tmp)
-        frames = emu.grab_sequence("s", (900, 901, 902))
-        self.assertEqual([v for v, _ in frames], [900, 901, 902])
-        self.assertEqual(emu.armed_at_first_wait, 3)
-
 
 class TestFifo(Case):
     def emulator(self):
         fifo = self.tmp / "fifo"
         os.mkfifo(fifo)
-        return hatari.Emulator(self.tmp, fifo=str(fifo),
-                               log=str(self.tmp / "log"))
+        return hatari.Emulator(fifo=str(fifo))
 
     def in_thread(self, work):
         thread = threading.Thread(target=work, daemon=True)

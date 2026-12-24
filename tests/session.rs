@@ -3,10 +3,12 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use common::{Server, children, gone};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1317,4 +1319,72 @@ fn a_hatari_that_falls_while_a_script_computes_is_not_told_as_running() {
         refused.starts_with("script:1: the script takes too long\nHatari ended on its own"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_capture_is_an_image_kept_in_a_new_file() {
+    let hatari = False::sound();
+    let file = hatari.path("a.png");
+    let capture = |server: &mut Server, file: &str| {
+        let params = json!({"name": "capture", "arguments": {"file": file}});
+        let result = server.request(50, "tools/call", params);
+        let one = result["content"][0].clone();
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        match result["isError"] == true {
+            true => Err(one["text"].as_str().unwrap().to_owned()),
+            false => Ok(one),
+        }
+    };
+    let mut server = hatari.server();
+    let refused = capture(&mut server, &file).unwrap_err();
+    assert_eq!(refused, "no session is up");
+    server.call("start", hatari.request()).unwrap();
+    let refused = capture(&mut server, &file).unwrap_err();
+    assert_eq!(refused, "the machine is running");
+    server.call("freeze", json!({})).unwrap();
+
+    // What the machine holds, set where the false one keeps it.
+    let memory = children(server.child.id())[0];
+    let memory = fs::read_link(format!("/proc/{memory}/cwd"))
+        .unwrap()
+        .join("mem");
+    let memory = fs::File::options().write(true).open(memory).unwrap();
+    let set = |at: u64, bytes: &[u8]| memory.write_all_at(bytes, at).unwrap();
+    set(0xff8201, &[7, 0xff, 0]);
+    let first = capture(&mut server, &file).unwrap();
+    assert_eq!(first["mimeType"], "image/png");
+    let kept = fs::read(&file).unwrap();
+    assert!(kept.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let same = base64::prelude::BASE64_STANDARD.encode(&kept);
+    assert_eq!(first["data"], json!(same));
+    let refused = capture(&mut server, &file).unwrap_err();
+    assert!(refused.contains("is already there"), "{refused}");
+    assert_eq!(fs::read(&file).unwrap(), kept);
+
+    let none = hatari.path("none.png");
+    // Only two bits of the byte are the resolution.
+    for (mode, name) in [(0xfd, "medium"), (2, "high"), (3, "unknown")] {
+        set(0xff8260, &[mode]);
+        let refused = capture(&mut server, &none).unwrap_err();
+        assert!(
+            refused.contains(&format!("in {name} resolution")),
+            "{refused}"
+        );
+    }
+    set(0xff8260, &[0xfc]);
+    set(0xff8201, &[0x0f, 0xff, 0xff]);
+    let refused = capture(&mut server, &none).unwrap_err();
+    assert!(
+        refused.starts_with("the video memory cannot be read: 0x000fff00"),
+        "{refused}"
+    );
+    server.call("stop", json!({})).unwrap();
+
+    let mut request = hatari.request();
+    request["machine"] = json!("ste");
+    server.call("start", request).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    let refused = capture(&mut server, &none).unwrap_err();
+    assert!(refused.contains("only on an ST or a Mega ST"), "{refused}");
+    assert!(!Path::new(&none).exists());
 }

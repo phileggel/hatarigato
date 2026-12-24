@@ -27,6 +27,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::screen;
+
 /// The oldest Hatari this is known to drive.
 const OLDEST: [u32; 3] = [2, 6, 1];
 
@@ -538,13 +540,7 @@ impl Hatari {
 
     /// How the hardware of the frozen machine is set.
     pub async fn hardware(&mut self) -> Result<Hardware, String> {
-        if !matches!(self.machine, Machine::St | Machine::MegaSt) {
-            return Err(format!(
-                "the hardware is read only on an ST or a Mega ST, and this is a {}: \
-                 what Hatari gives for it was not checked",
-                self.machine.name()
-            ));
-        }
+        self.is_st("the hardware is read")?;
         let colours = (0..16).map(|n| (PALETTE + 2 * n, 2, 0x777, format!("colour {n}")));
         let held = HELD.map(|(address, size, bits, name)| (address, size, bits, name.into()));
         let mut registers = Vec::new();
@@ -572,6 +568,40 @@ impl Hatari {
         }
         registers.sort_by(|a, b| a.address.cmp(&b.address));
         Ok(Hardware { registers })
+    }
+
+    fn is_st(&self, what: &str) -> Result<(), String> {
+        if matches!(self.machine, Machine::St | Machine::MegaSt) {
+            return Ok(());
+        }
+        Err(format!(
+            "{what} only on an ST or a Mega ST, and this is a {}: \
+             what Hatari gives for it was not checked",
+            self.machine.name()
+        ))
+    }
+
+    /// Rebuild the screen of the frozen machine from its video memory, keep it as a PNG in a
+    /// file that is not there yet, and give the same bytes.
+    pub async fn capture(&mut self, to: &Path) -> Result<Vec<u8>, String> {
+        self.is_st("the screen is captured")?;
+        free(to)?;
+        let mode = self.read_memory(0xff8260, 1).await?[0] & 3;
+        if let Some(name) = [None, Some("medium"), Some("high"), Some("unknown")][usize::from(mode)]
+        {
+            return Err(format!(
+                "the machine is in {name} resolution, and only the low one, 320x200, is captured"
+            ));
+        }
+        let base = self.read_memory(0xff8201, 3).await?;
+        let base = u32::from(base[0]) << 16 | u32::from(base[2]) << 8;
+        self.holds(base, screen::FRAME, false)
+            .map_err(|why| format!("the video memory cannot be read: {why}"))?;
+        let frame = self.read_memory(base, screen::FRAME).await?;
+        let palette = self.read_memory(PALETTE, 32).await?;
+        let png = screen::png(&frame, &palette);
+        keep(to, &png)?;
+        Ok(png)
     }
 
     /// Refuse what is not all in the machine's memory. Hatari does not: it reads zeros
@@ -1351,5 +1381,63 @@ mod tests {
         assert!(hatari.run_until("pc = 1", 50).await.is_ok_and(|met| !met));
         let after = hardware(&mut hatari).await;
         assert!(after.contains(&"fffa0b 0x20".into()), "{after:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_screen_is_the_one_the_program_set() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        // The first sixteen pixels are the sixteen colours in order, and the last one is 15.
+        let mut frame = vec![0; screen::FRAME];
+        frame[..8].copy_from_slice(&[0x55, 0x55, 0x33, 0x33, 0x0f, 0x0f, 0x00, 0xff]);
+        for plane in 0..4 {
+            frame[screen::FRAME - 1 - 2 * plane] = 1;
+        }
+        hatari.write_memory(0x60000, &frame).await.unwrap();
+        // move.b #6,$8201.w; move.b #0,$8203.w; move.w #$0123,$8240.w; move.w #$0765,$825e.w
+        // move.b #mode,$8260.w; bra.s *
+        let program = |mode| {
+            format!(
+                "$11 $fc $00 $06 $82 $01 $11 $fc $00 $00 $82 $03 $31 $fc $01 $23 $82 $40 \
+                 $31 $fc $07 $65 $82 $5e $11 $fc $00 ${mode} $82 $60 $60 $fe"
+            )
+        };
+        hatari.resume().await.unwrap();
+        run(&mut hatari, &program(0)).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        hatari.freeze().await.unwrap();
+        let png = hatari.capture(&folder.path().join("a.png")).await.unwrap();
+        assert_eq!(fs::read(folder.path().join("a.png")).unwrap(), png);
+        let again = hatari.capture(&folder.path().join("b.png")).await.unwrap();
+        assert_eq!(png, again);
+        // After the header, the palette: the first colour and the last.
+        assert_eq!(png[41..44], [36, 72, 109]);
+        assert_eq!(png[86..89], [255, 218, 182]);
+        let mut lines = Vec::new();
+        let packed = &png[101..];
+        io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(packed), &mut lines).unwrap();
+        assert_eq!(lines.len(), 200 * 161);
+        assert_eq!(
+            lines[..9],
+            [0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+        );
+        assert!(lines[9..200 * 161 - 1].iter().all(|b| *b == 0));
+        assert_eq!(lines[200 * 161 - 1], 0x0f);
+
+        hatari.resume().await.unwrap();
+        for (mode, name) in [(1, "medium"), (2, "high")] {
+            run(&mut hatari, &program(mode)).await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+            hatari.freeze().await.unwrap();
+            let refused = hatari
+                .capture(&folder.path().join("c.png"))
+                .await
+                .unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+            hatari.resume().await.unwrap();
+        }
+        assert!(!folder.path().join("c.png").exists());
     }
 }
