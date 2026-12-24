@@ -37,10 +37,12 @@ the target: what the product is once built. This file is how the work is done.
   `git config core.hooksPath .githooks`.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
-- A change to code gets one pass of `python-reviewer` before it is pushed. Each finding is
-  fixed, or declined by the owner.
-- The branch is pushed and a pull request opened on the owner's word; it names the issue it
-  closes (`Closes #n`). On their word again it is squashed into `main` under its title.
+- Every change gets one pass of `python-reviewer` before it is pushed: code, a script or a
+  document. Each finding is fixed, or declined by the owner.
+- The branch is pushed and a pull request opened, naming the issue it closes (`Closes #n`).
+  The agent squashes it into `main` under its title once the gate is green and every
+  finding is settled. No pull request waits for the owner: the review is what stands
+  between a change and `main`.
 - Never force-push, rewrite published history, bypass a hook, tag or publish a version
   without the owner's word.
 

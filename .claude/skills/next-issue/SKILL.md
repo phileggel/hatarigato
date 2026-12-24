@@ -16,9 +16,9 @@ description: Take one hatarigato issue from Ready to closed - pick it, build it,
    if none is known. A step that was not run is reported as not run.
 5. **Review.** One pass of `python-reviewer`, with one or two precise questions. Fix each
    finding, or put it to the owner.
-6. **Land.** One commit, its corrections as fixups. Show the owner what changed. On their
-   word, push the branch and open the pull request that closes the issue; the hook runs
-   the gate. On their word again, squash it into `main`.
+6. **Land.** One commit, its corrections as fixups. Push the branch, where the hook runs
+   the gate, and open the pull request that closes the issue. Squash it into `main` once
+   every finding is settled.
 7. **Close.** One comment on the issue saying what was verified, and move it to Done.
 
 End with what now works, the gate's numbers, and what is left.
