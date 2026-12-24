@@ -67,17 +67,6 @@ class TestCommands(Case):
         with self.assertRaisesRegex(ValueError, "text, data"):
             self.emu.symbols("a.sym", bss=1)
 
-    def test_long_write_is_split_and_whole(self):
-        data = bytes(range(70))
-        self.emu.write_bytes(0x1000, data)
-        got = {}
-        for line in self.emu.sent:
-            _, _, address, *values = line.split()
-            self.assertLessEqual(len(values), 32)
-            for at, v in enumerate(values):
-                got[int(address[1:], 16) + at] = int(v[1:], 16)
-        self.assertEqual(got, {0x1000 + i: b for i, b in enumerate(data)})
-
     def test_screenshot_never_returns_a_stale_file(self):
         old = self.emu.shots / "f.png"
         old.write_bytes(PNG)

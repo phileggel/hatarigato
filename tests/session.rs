@@ -48,12 +48,22 @@ registers() {{
     echo "00fc62bc 0801 0005                btst.l #\$0005,d1"
     echo "Next PC: 00fc62c0"
 }}
+touch mem && truncate -s 1M mem
+# save <file> <address> <length>, and load <file> <address>, both in decimal.
+save() {{ tail -c +$(($2 + 1)) mem | head -c "$3" > "$1"; }}
+load() {{ dd if="$1" of=mem bs=1 seek="$2" conv=notrunc 2>&1; }}
 # The debugger, on stdin, until the machine is let go.
 debugger() {{
     while read -r word what; do
         case $word in
             e) if [ "$what" = pc ]; then value 0xfc62bc; else value "$what"; fi ;;
             r) registers ;;
+            savebin | loadbin)
+                set -- $(echo "$what" | tr -d '$')
+                case $word in
+                    savebin) save "$1" $((0x$2)) $((0x$3)) ;;
+                    loadbin) load "$1" $((0x$2)) ;;
+                esac ;;
             c) return ;;
             quit) quit ;;
         esac
@@ -550,4 +560,114 @@ value() {
             json!({"state": "running"})
         );
     }
+}
+
+/// A server with its machine frozen.
+fn frozen(hatari: &False) -> Server {
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    server
+}
+
+#[test]
+fn memory_is_read_and_written_only_while_frozen_and_in_ram() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let write = json!({"address": "0x70000", "bytes": "4e71FF"});
+    let read = json!({"address": "0x6ffff", "length": 5});
+    assert_eq!(
+        server.call("write_memory", write.clone()).unwrap(),
+        json!({"address": "0x00070000", "length": 3})
+    );
+    assert_eq!(
+        server.call("read_memory", read.clone()).unwrap(),
+        json!({"address": "0x0006ffff", "bytes": "004e71ff00"})
+    );
+    // The last byte of the memory, and one more.
+    let read_at = |address: &str, length| json!({"address": address, "length": length});
+    server.call("read_memory", read_at("0xfffff", 1)).unwrap();
+    server
+        .call("read_memory", read_at("0x0", 0x100000))
+        .unwrap();
+    for (address, length, why) in [
+        ("0xfffff", 2, "0x000fffff to 0x00100001 is not all in RAM"),
+        (
+            "0xffffffff",
+            9,
+            "0xffffffff to 0x100000008 is not all in RAM",
+        ),
+        ("0x70000", 0, "the length is 0"),
+        ("70000", 1, "\"70000\" is no address"),
+        ("0x+7", 1, "\"0x+7\" is no address"),
+        ("0x100000000", 1, "is no address"),
+    ] {
+        let refused = server.call("read_memory", read_at(address, length));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    for (address, bytes, why) in [
+        (
+            "0xfffff",
+            "0102",
+            "is not all in RAM, 0x00000008 to 0x00100000",
+        ),
+        ("0x7", "0102", "is not all in RAM, 0x00000008 to 0x00100000"),
+        ("0x70000", "", "the length is 0"),
+        ("0x70000", "012", "are not pairs"),
+        ("0x70000", "0é", "are not pairs"),
+    ] {
+        let write = json!({"address": address, "bytes": bytes});
+        let refused = server.call("write_memory", write).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    // None of it cost the session.
+    server.call("resume", json!({})).unwrap();
+    for (tool, request) in [("read_memory", read), ("write_memory", write)] {
+        let refused = server.call(tool, request).unwrap_err();
+        assert_eq!(refused, "the machine is running");
+    }
+}
+
+#[test]
+fn a_read_that_fell_short_or_a_write_that_did_not_land_is_told() {
+    let read = ("read_memory", json!({"address": "0x70000", "length": 3}));
+    let write = (
+        "write_memory",
+        json!({"address": "0x70000", "bytes": "000001"}),
+    );
+    for (fault, (tool, request), why) in [
+        (
+            "save() { echo > \"$1\"; }",
+            &read,
+            "1 bytes were read, and not 3",
+        ),
+        ("save() { echo Cannot open; }", &read, "nothing was read: "),
+        (
+            "load() { :; }",
+            &write,
+            "0x00070002 holds 0x00, and not 0x01",
+        ),
+    ] {
+        let hatari = False::with(SOUND, fault, "exit 0");
+        let mut server = frozen(&hatari);
+        let refused = server.call(tool, request.clone()).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        // Hatari is sound, and still there.
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn an_earlier_read_is_not_taken_for_a_new_one() {
+    let once = "save() { [ -z \"$saved\" ] && saved=1 && echo > \"$1\"; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    let read = json!({"address": "0x70000", "length": 1});
+    assert_eq!(
+        server.call("read_memory", read.clone()).unwrap()["bytes"],
+        "0a"
+    );
+    let refused = server.call("read_memory", read).unwrap_err();
+    assert!(refused.starts_with("nothing was read"), "{refused}");
 }

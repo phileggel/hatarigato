@@ -70,6 +70,57 @@ struct Stopped {
     status: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadRequest {
+    /// The first address, in hexadecimal, such as 0x70000.
+    address: String,
+    /// How many bytes.
+    length: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WriteRequest {
+    /// The first address, in hexadecimal, such as 0x70000.
+    address: String,
+    /// The bytes, two hexadecimal digits each, with nothing between them, such as 4e71.
+    bytes: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Memory {
+    address: String,
+    /// The bytes, two hexadecimal digits each.
+    bytes: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Written {
+    address: String,
+    /// How many bytes were written, and read back the same.
+    length: usize,
+}
+
+fn address(told: &str) -> Result<u32, String> {
+    told.strip_prefix("0x")
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| format!("{told:?} is no address: 0x and hexadecimal digits are needed"))
+}
+
+fn bytes(told: &str) -> Result<Vec<u8>, String> {
+    let digit = |b: &u8| (*b as char).to_digit(16);
+    told.as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [high, low] => Some((digit(high)? << 4 | digit(low)?) as u8),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| "the bytes are not pairs of hexadecimal digits".into())
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum State {
@@ -98,9 +149,9 @@ async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String
     }
 }
 
-/// An error from Hatari is the end of the session: none is left for the next call.
+/// An error can be the end of Hatari: no session is left for the next call.
 fn over<T>(session: &mut Option<Hatari>, done: Result<T, String>) -> Result<T, String> {
-    if done.is_err() {
+    if done.is_err() && session.as_mut().is_some_and(Hatari::ended) {
         *session = None;
     }
     done
@@ -195,6 +246,46 @@ impl Hatarigato {
         expect(&mut session, true).await?;
         let done = session.as_mut().unwrap().registers().await;
         over(&mut session, done).map(Json)
+    }
+
+    /// Read the memory of the frozen machine: its RAM or its ROM.
+    #[tool]
+    async fn read_memory(
+        &self,
+        Parameters(request): Parameters<ReadRequest>,
+    ) -> Result<Json<Memory>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let address = address(&request.address)?;
+        hatari.holds(address, request.length, false)?;
+        let done = hatari.read_memory(address, request.length).await;
+        let bytes = over(&mut session, done)?;
+        Ok(Json(Memory {
+            address: format!("0x{address:08x}"),
+            bytes: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        }))
+    }
+
+    /// Write to the RAM of the frozen machine. What was written is read back before the
+    /// answer.
+    #[tool]
+    async fn write_memory(
+        &self,
+        Parameters(request): Parameters<WriteRequest>,
+    ) -> Result<Json<Written>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let address = address(&request.address)?;
+        let bytes = bytes(&request.bytes)?;
+        hatari.holds(address, bytes.len(), true)?;
+        let done = hatari.write_memory(address, &bytes).await;
+        over(&mut session, done)?;
+        Ok(Json(Written {
+            address: format!("0x{address:08x}"),
+            length: bytes.len(),
+        }))
     }
 }
 
