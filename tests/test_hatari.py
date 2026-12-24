@@ -1,8 +1,6 @@
-"""The driver, with no emulator: command strings, refusals and process ends."""
+"""The driver, with no emulator: command strings, and refusals."""
 
 import os
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -19,7 +17,7 @@ class Recorder(hatari.Emulator):
     """Records what goes down the fifo, and writes the files it names."""
 
     def __init__(self, tmp):
-        super().__init__(tos="/none.img", shots_dir=tmp / "shots")
+        super().__init__(shots_dir=tmp / "shots")
         self.shots.mkdir(parents=True, exist_ok=True)
         self.sent = []
         self.writes = True
@@ -153,7 +151,7 @@ class TestFifo(Case):
     def emulator(self):
         fifo = self.tmp / "fifo"
         os.mkfifo(fifo)
-        return hatari.Emulator("/none.img", self.tmp, fifo=str(fifo),
+        return hatari.Emulator(self.tmp, fifo=str(fifo),
                                log=str(self.tmp / "log"))
 
     def in_thread(self, work):
@@ -202,61 +200,6 @@ class TestFifo(Case):
         emu.send(*lines)
         thread.join(10)
         self.assertEqual(got, ["\n".join(lines) + "\n"])
-
-
-class TestProcess(Case):
-    """`launch` and `quit` over a real child that ignores SIGTERM."""
-
-    def launched(self, fifo=True):
-        real, started = subprocess.Popen, []
-
-        def popen(args, **kw):
-            if "--cmd-fifo" not in args:
-                return real(args, **kw)
-            if fifo:
-                os.mkfifo(args[args.index("--cmd-fifo") + 1])
-            child = real([sys.executable, "-c",
-                          "import signal, time\n"
-                          "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                          "print('up', flush=True)\ntime.sleep(60)"], **kw)
-            self.addCleanup(child.wait)
-            self.addCleanup(child.kill)
-            started.append(child)
-            return child
-
-        for name, value in (("SEND_TIMEOUT", 0.1), ("QUIT_TIMEOUT", 0.5)):
-            patch = mock.patch.object(hatari, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
-        emu = hatari.Emulator("/none.img", self.tmp / "shots", exe="/none/hatari",
-                              fifo=str(self.tmp / "fifo"),
-                              log=str(self.tmp / "log"))
-        with mock.patch.object(subprocess, "Popen", popen):
-            try:
-                emu.launch()
-            except RuntimeError as why:
-                return emu, started[0], str(why)
-        deadline = time.time() + 10
-        while "up" not in emu.log.read_text().split() and time.time() < deadline:
-            time.sleep(0.05)
-        return emu, started[0], None
-
-    def test_quit_ends_a_process_that_ignores_it(self):
-        emu, child, why = self.launched()
-        self.assertIsNone(why)
-        self.assertIsNone(child.poll())
-        self.assertIn("/none/hatari", emu.log.read_text())
-        emu.quit()
-        self.assertEqual(child.returncode, -9)
-
-    def test_failed_launch_leaves_nothing(self):
-        with mock.patch.object(hatari.time, "sleep"):
-            _, child, why = self.launched(fifo=False)
-        self.assertIn("fifo", why)
-        self.assertIsNotNone(child.returncode)
-
-    def test_quit_without_launch(self):
-        hatari.Emulator("/none.img", self.tmp, fifo=str(self.tmp / "no")).quit()
 
 
 if __name__ == "__main__":

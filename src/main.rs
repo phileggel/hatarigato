@@ -1,16 +1,135 @@
+mod hatari;
+
 use std::error::Error;
 use std::io;
-use std::process;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
+use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, ServiceExt, transport::stdio};
+use rmcp::service::RequestContext;
+use rmcp::{
+    RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Mutex;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-struct Hatarigato;
+use hatari::{Ended, Hatari, Machine, Settings};
 
+/// What the server holds: the one session, when there is one.
+struct Hatarigato {
+    session: Mutex<Option<Hatari>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StartRequest {
+    /// Path of the ROM image (TOS or EmuTOS).
+    tos: PathBuf,
+    /// Path of a floppy image for drive A. The machine works on a copy: the file is never
+    /// changed.
+    floppy: Option<PathBuf>,
+    /// The machine to emulate. Default: st.
+    #[serde(default)]
+    machine: Machine,
+    /// The size of its memory in KiB, such as 512, 1024, 2048 or 4096. Default: 1024.
+    #[serde(default = "one_mib")]
+    memory_kib: u32,
+    /// Whether Hatari's window is shown. Hidden, no display is needed. Default: true.
+    #[serde(default = "shown")]
+    window: bool,
+}
+
+fn one_mib() -> u32 {
+    1024
+}
+
+fn shown() -> bool {
+    true
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Started {
+    /// Hatari's version.
+    hatari: String,
+    machine: Machine,
+    memory_kib: u32,
+    window: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Stopped {
+    ended: Ended,
+    /// The exit code, or the signal that ended it.
+    status: String,
+}
+
+#[tool_router]
+impl Hatarigato {
+    /// Start Hatari and keep it running between calls, until `stop`. One session at a time.
+    #[tool]
+    async fn start(
+        &self,
+        Parameters(request): Parameters<StartRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Started>, String> {
+        let mut session = self.session.lock().await;
+        if let Some(hatari) = session.as_mut() {
+            let died = hatari.died().await;
+            if let Some(why) = died {
+                *session = None;
+                return Err(why);
+            }
+            return Err("a session is already up: stop it first".into());
+        }
+        // Hatari reads 14 and less as MiB.
+        if request.memory_kib <= 14 {
+            return Err(format!("memory_kib: {} KiB is no size", request.memory_kib));
+        }
+        let settings = Settings {
+            tos: request.tos,
+            floppy: request.floppy,
+            machine: request.machine,
+            memory_kib: request.memory_kib,
+            window: request.window,
+        };
+        let hatari = tokio::select! {
+            started = Hatari::start(&settings) => started?,
+            // Nobody will be told of this session: none is left.
+            () = context.ct.cancelled() => return Err("cancelled".into()),
+        };
+        let started = Started {
+            hatari: hatari.version.clone(),
+            machine: request.machine,
+            memory_kib: request.memory_kib,
+            window: request.window,
+        };
+        *session = Some(hatari);
+        Ok(Json(started))
+    }
+
+    /// End the session, and say how Hatari ended.
+    #[tool]
+    async fn stop(&self) -> Result<Json<Stopped>, String> {
+        let mut session = self.session.lock().await;
+        let Some(mut hatari) = session.take() else {
+            return Err("no session is up".into());
+        };
+        if let Some(why) = hatari.died().await {
+            return Err(why);
+        }
+        let (ended, status) = hatari.end().await?;
+        Ok(Json(Stopped { ended, status }))
+    }
+}
+
+#[tool_handler]
 impl ServerHandler for Hatarigato {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
@@ -19,23 +138,47 @@ impl ServerHandler for Hatarigato {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() -> ExitCode {
     log();
-    let ended = tokio::select! {
-        ended = serve() => ended,
-        () = nobody_reads() => Err("the client no longer reads the answers".into()),
-    };
-    if let Err(why) = ended {
-        eprintln!("{why}");
-        // Not a return: the runtime would first wait for the pending read of stdin.
-        process::exit(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime needs nothing that can be missing");
+    let ended = runtime.block_on(async {
+        tokio::select! {
+            ended = serve() => ended,
+            why = told_to_end() => Err(why.into()),
+            () = nobody_reads() => Err("the client no longer reads the answers".into()),
+        }
+    });
+    // The session goes with the tasks that hold it. Dropped, the runtime would first wait
+    // for the pending read of stdin.
+    runtime.shutdown_background();
+    match ended {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 async fn serve() -> Result<(), Box<dyn Error>> {
-    Hatarigato.serve(stdio()).await?.waiting().await?;
+    let server = Hatarigato {
+        session: Mutex::new(None),
+    };
+    server.serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+/// Ends on the signals that ask a program to end, so that it cleans up after itself.
+async fn told_to_end() -> &'static str {
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM can be handled");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT can be handled");
+    tokio::select! {
+        _ = term.recv() => "ended by SIGTERM",
+        _ = int.recv() => "ended by SIGINT",
+    }
 }
 
 /// What the SDK has to say goes to stderr. A message it cannot parse gets no answer, and
