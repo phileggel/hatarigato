@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  quality:
+  python:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -20,3 +20,14 @@ jobs:
       - run: pip install ruff==0.17.0
       - run: python3 -m unittest discover -s tests -t .
       - run: ruff check .
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - run: rustup default 1.99.0
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

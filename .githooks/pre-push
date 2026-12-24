@@ -1,6 +1,6 @@
 #!/bin/sh
-# Before a push: main takes none, then the gate: the commit is what is on disk, the tests,
-# the linter.
+# Before a push: main takes none, then the gate: the commit is what is on disk, then the
+# tests and the linters of each language.
 
 # git gives one line per ref pushed: local ref, local sha, remote ref, remote sha.
 while read -r _ _ remote _; do
@@ -19,3 +19,6 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 python3 -m unittest discover -s tests -t . || exit 1
 ruff check . || exit 1
+cargo fmt --check || exit 1
+cargo clippy --locked --all-targets -- -D warnings || exit 1
+cargo test --locked || exit 1
