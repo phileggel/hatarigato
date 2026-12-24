@@ -1,0 +1,10 @@
+#!/bin/sh
+# No commit is made on main: a change lives on its own branch (CLAUDE.md, Work).
+# A detached HEAD names no branch and passes: a rebase commits there.
+# git runs no hook for a revert, a cherry-pick or a fast-forward: those are stopped at
+# the push, where main takes none.
+ref=$(git symbolic-ref --quiet HEAD) || exit 0
+if [ "$ref" = refs/heads/main ]; then
+    echo "RED: no commit on main. Cut a branch first: git switch -c type/slug"
+    exit 1
+fi

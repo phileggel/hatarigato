@@ -1,0 +1,44 @@
+#!/bin/sh
+# The commit rules of CLAUDE.md (Work), on the message git is about to record.
+# Every fault is told before the verdict.
+
+# A merge keeps the title git gives it: it goes when the pull request is squashed.
+git rev-parse -q --verify MERGE_HEAD >/dev/null && exit 0
+
+# The message as git will record it. With no editor (-m, -F, --fixup) git sets GIT_EDITOR
+# to ":" for its hooks and only trims whitespace. After an editor it also drops the
+# comment lines, and what lies under the scissors line of `commit -v`.
+if [ "${GIT_EDITOR-}" = : ]; then
+    message=$(git stripspace <"$1")
+else
+    message=$(sed -e '/^# -\{24\} >8 -\{24\}$/,$d' "$1" | git stripspace --strip-comments)
+fi
+# A fixup is held to the title of the commit it corrects.
+title=$(printf '%s\n' "$message" | sed -n -e '1s/^\(fixup! \)*//p')
+description=${title#*: }
+fail=0
+
+red() {
+    echo "RED: $1"
+    fail=1
+}
+
+types='feat|fix|docs|test|chore|refactor|ci'
+scopes='session|machine|state|screen'
+printf '%s\n' "$title" | grep -Eq "^($types)(\(($scopes)\))?: [^[:space:]]" ||
+    red "not 'type: description' or 'type(scope): description': $title"
+# git reads the whole first paragraph as the title.
+[ -z "$(printf '%s\n' "$message" | sed -n -e '2p')" ] ||
+    red "the title runs over one line: a blank line comes before the body"
+[ "$(printf '%s' "$description" | wc -m)" -le 100 ] ||
+    red "the description is over 100 characters"
+printf '%s\n' "$description" | grep -q '^[[:upper:]]' &&
+    red "the description starts with a capital"
+case $title in
+    *.) red "the title ends with a period" ;;
+esac
+body=$(printf '%s\n' "$message" | sed -e '1d' -e '/^$/d' | wc -l)
+[ "$body" -le 5 ] || red "the body is over 5 lines ($body)"
+printf '%s\n' "$message" | grep -Eiq '^co-authored-by:' && red "a Co-Authored-By line"
+
+exit $fail

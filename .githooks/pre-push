@@ -1,5 +1,15 @@
 #!/bin/sh
-# The gate before a push: the commit is what is on disk, the tests, the linter.
+# Before a push: main takes none, then the gate: the commit is what is on disk, the tests,
+# the linter.
+
+# git gives one line per ref pushed: local ref, local sha, remote ref, remote sha.
+while read -r _ _ remote _; do
+    if [ "$remote" = refs/heads/main ]; then
+        echo "RED: main takes no push. It moves by a merged pull request (CLAUDE.md, Work)"
+        exit 1
+    fi
+done
+
 unset $(git rev-parse --local-env-vars)
 cd "$(dirname "$0")/.." || exit 1
 if [ -n "$(git status --porcelain)" ]; then
