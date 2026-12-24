@@ -993,7 +993,7 @@ fn rom(image: &[u8]) -> Option<Range<u64>> {
 }
 
 /// Refuse a file that is already there, before anything is done for it.
-fn free(file: &Path) -> Result<(), String> {
+pub fn free(file: &Path) -> Result<(), String> {
     match fs::symlink_metadata(file) {
         Ok(_) => Err(format!(
             "{}: it is already there, and is not written over",
@@ -1004,7 +1004,7 @@ fn free(file: &Path) -> Result<(), String> {
 }
 
 /// Write a file the agent named: never over one that came meanwhile, and whole or not at all.
-fn keep(file: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn keep(file: &Path, bytes: &[u8]) -> Result<(), String> {
     let refused = |why| format!("{}: not written: {why}", file.display());
     let mut kept = File::create_new(file).map_err(refused)?;
     kept.write_all(bytes).map_err(|why| {

@@ -24,7 +24,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use hatari::{Ended, Hardware, Hatari, Machine, Registers, Settings};
+use hatari::{Ended, Hardware, Hatari, Machine, Registers, Settings, free, keep};
 
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
@@ -81,6 +81,8 @@ struct ReadRequest {
     address: String,
     /// How many bytes.
     length: usize,
+    /// Path of a new file to keep the bytes in, as they are. They are then not in the answer.
+    file: Option<PathBuf>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -95,8 +97,12 @@ struct WriteRequest {
 #[derive(Serialize, JsonSchema)]
 struct Memory {
     address: String,
-    /// The bytes, two hexadecimal digits each.
-    bytes: String,
+    /// The bytes, two hexadecimal digits each, unless a file keeps them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<String>,
+    /// How many bytes the file holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -437,7 +443,8 @@ impl Hatarigato {
         over(&mut session, done).map(Json)
     }
 
-    /// Read the memory of the frozen machine: its RAM or its ROM.
+    /// Read the memory of the frozen machine: its RAM or its ROM. A long read is better kept in
+    /// a file. One that is already there is refused.
     #[tool]
     async fn read_memory(
         &self,
@@ -448,11 +455,18 @@ impl Hatarigato {
         let hatari = session.as_mut().unwrap();
         let address = address(&request.address)?;
         hatari.holds(address, request.length, false)?;
+        if let Some(file) = &request.file {
+            free(file)?;
+        }
         let done = hatari.read_memory(address, request.length).await;
         let bytes = over(&mut session, done)?;
+        if let Some(file) = &request.file {
+            keep(file, &bytes)?;
+        }
         Ok(Json(Memory {
             address: format!("0x{address:08x}"),
-            bytes: hex(&bytes),
+            length: request.file.is_some().then_some(bytes.len()),
+            bytes: request.file.is_none().then(|| hex(&bytes)),
         }))
     }
 
