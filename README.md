@@ -29,7 +29,8 @@ Code taken from it carries its licence notice.
 
 ## Requirements
 
-Python 3 with no dependency, and Hatari 2.3 or later on the `PATH`, or named by `$HATARI`.
+Python 3 with no package to install, and [Hatari](https://www.hatari-emu.org/) 2.6.1 or later,
+on the `PATH` or named by `$HATARI`.
 
 A ROM image is needed too: [EmuTOS](https://emutos.sourceforge.io/) is free.
 
