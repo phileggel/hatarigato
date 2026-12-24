@@ -238,3 +238,52 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
         assert!(!refused.contains(":once"), "{refused}");
     }
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_loaded_state_is_the_saved_one_and_goes_on_alike() {
+    let held = tempfile::tempdir().unwrap();
+    // With a floppy the machine is caught while it reads it, and what comes next varies.
+    for floppy in [true, false] {
+        let file = json!({"file": held.path().join(format!("a state {floppy}.sav"))});
+        let mut request = json!({"tos": tos(), "window": false});
+        if floppy {
+            request["floppy"] = json!(blank_floppy(&held));
+        }
+        // All there is to read, and what the machine makes of it over many interrupts.
+        let look = |server: &mut Server| {
+            let ram = json!({"address": "0x0", "length": 1024 * 1024});
+            let mut seen = vec![
+                server.call("read_memory", ram).unwrap(),
+                server.call("hardware", json!({})).unwrap(),
+                server.call("registers", json!({})).unwrap(),
+            ];
+            for _ in 0..if floppy { 0 } else { 30 } {
+                let until = json!({"condition": "($4ba).l ! ($4ba).l", "frames": 50});
+                assert_eq!(server.call("run_until", until).unwrap()["met"], true);
+                seen.push(server.call("registers", json!({})).unwrap());
+            }
+            seen
+        };
+        let write = |bytes| json!({"address": "0x70000", "bytes": bytes});
+        let mut server = started(request.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        server.call("freeze", json!({})).unwrap();
+        server.call("write_memory", write("1234")).unwrap();
+        server.call("save_state", file.clone()).unwrap();
+        let first = look(&mut server);
+        server.call("write_memory", write("ffff")).unwrap();
+        server.call("load_state", file.clone()).unwrap();
+        assert!(look(&mut server) == first);
+        server.call("stop", json!({})).unwrap();
+
+        let mut server = started(request);
+        server.call("freeze", json!({})).unwrap();
+        server.call("load_state", file).unwrap();
+        assert!(look(&mut server) == first);
+        // The loaded machine still takes orders.
+        server.call("resume", json!({})).unwrap();
+        server.call("freeze", json!({})).unwrap();
+        assert_eq!(server.call("stop", json!({})).unwrap()["ended"], "quit");
+    }
+}

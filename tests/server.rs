@@ -26,10 +26,12 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
         [
             "freeze",
             "hardware",
+            "load_state",
             "read_memory",
             "registers",
             "resume",
             "run_until",
+            "save_state",
             "start",
             "stop",
             "write_memory"

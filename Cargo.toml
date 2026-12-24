@@ -8,6 +8,7 @@ repository = "https://github.com/phileggel/hatarigato"
 publish = false
 
 [dependencies]
+flate2 = "1.1.11"
 libc = "0.2.192"
 rmcp = { version = "3.17.0", default-features = false, features = ["macros", "server", "transport-io"] }
 schemars = "1"

@@ -1,6 +1,7 @@
 //! One Hatari process: started, asked, ended.
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
@@ -13,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, path};
 
+use flate2::Crc;
+use flate2::read::GzDecoder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -190,6 +193,8 @@ pub struct Hatari {
     folder: TempDir,
     pub version: String,
     machine: Machine,
+    /// What a state must have been saved on to be loaded here.
+    kind: String,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -202,7 +207,16 @@ impl Hatari {
         let exe = env::var_os("HATARI").unwrap_or_else(|| "hatari".into());
         let version = version(&exe).await?;
         let tos = readable(&settings.tos)?;
-        let rom = rom(&tos)?;
+        let image = fs::read(&tos).map_err(|why| format!("{}: {why}", tos.display()))?;
+        let rom = rom(&image);
+        let mut sum = Crc::new();
+        sum.update(&image);
+        let kind = format!(
+            "hatari {version}, {}, {} KiB, rom {:08x}",
+            settings.machine.name(),
+            settings.memory_kib,
+            sum.sum()
+        );
         if settings.window && !has_display() {
             return Err("no display to show Hatari's window on: \
                         neither $DISPLAY nor $WAYLAND_DISPLAY is set"
@@ -274,6 +288,7 @@ impl Hatari {
             folder,
             version,
             machine: settings.machine,
+            kind,
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -581,13 +596,7 @@ impl Hatari {
 
     /// Read the memory of the frozen machine.
     pub async fn read_memory(&mut self, address: u32, length: usize) -> Result<Vec<u8>, String> {
-        let file = self.folder.path().join("read");
-        // What an earlier read left must not be taken for this one.
-        if let Err(why) = fs::remove_file(&file)
-            && why.kind() != ErrorKind::NotFound
-        {
-            return Err(format!("the file of an earlier read stays: {why}"));
-        }
+        let file = self.cleared("read")?;
         let told = self
             .ask(&format!("savebin read ${address:x} ${length:x}"))
             .await?;
@@ -613,6 +622,58 @@ impl Hatari {
                 "the write did not land: 0x{at:08x} holds 0x{held:02x}, and not 0x{new:02x}"
             )),
         }
+    }
+
+    /// The path of a file Hatari is to write, with what an earlier call left there gone: it
+    /// must not be taken for the new one.
+    fn cleared(&self, name: &str) -> Result<PathBuf, String> {
+        let file = self.folder.path().join(name);
+        match fs::remove_file(&file) {
+            Err(why) if why.kind() != ErrorKind::NotFound => {
+                Err(format!("the file of an earlier call stays: {why}"))
+            }
+            _ => Ok(file),
+        }
+    }
+
+    /// Save the state of the frozen machine to a file that is not there yet. The machine is
+    /// then one instruction further, as it is after a load: from there on, both are the same.
+    pub async fn save_state(&mut self, to: &Path) -> Result<(), String> {
+        free(to)?;
+        let file = self.cleared("save")?;
+        let told = self.ask("statesave save").await?;
+        if !told.contains("Memory state file saved:") {
+            return Err(format!("Hatari did not save the state:\n{}", said(&told)));
+        }
+        let state = fs::read(&file)
+            .map_err(|why| why.to_string())
+            .and_then(|state| marked(state, &self.kind))
+            .map_err(|why| format!("Hatari did not save the state: {why}"))?;
+        keep(to, &state)?;
+        self.ask("s").await.map(drop)
+    }
+
+    /// Bring back a state that `save_state` wrote, on the same machine.
+    pub async fn load_state(&mut self, from: &Path) -> Result<(), String> {
+        let refused = |why: &dyn Display| format!("{}: {why}", from.display());
+        let state = fs::read(readable(from)?).map_err(|why| refused(&why))?;
+        // Hatari does not look at the checksum, nor whose state it is: it would go on with a
+        // machine that never was.
+        let kind = kind(&state).map_err(|why| refused(&why))?;
+        if kind != self.kind {
+            let why = format!("is of another machine: {kind}. This one is {}", self.kind);
+            return Err(format!("{} {why}", from.display()));
+        }
+        fs::write(self.folder.path().join("load"), state)
+            .map_err(|why| format!("nothing was loaded: {why}"))?;
+        // It loads when the machine moves, and drops every breakpoint: only a step stops it
+        // there.
+        let told = self.ask("stateload load\ns").await?;
+        if !told.contains("Memory state file restored:") {
+            let why = format!("Hatari did not load the state:\n{}", said(&told));
+            return Err(self.lost(&why).await);
+        }
+        Ok(())
     }
 
     /// Whether Hatari is gone, and the session with it.
@@ -872,14 +933,65 @@ async fn version(exe: &std::ffi::OsStr) -> Result<String, String> {
 
 /// Where a ROM image goes: its header says it, eight bytes in. None when that is not a place
 /// an ST has for its ROM.
-fn rom(tos: &Path) -> Result<Option<Range<u64>>, String> {
-    let image = fs::read(tos).map_err(|why| format!("{}: {why}", tos.display()))?;
+fn rom(image: &[u8]) -> Option<Range<u64>> {
     let start = image
         .get(8..12)
         .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
-    Ok(start
+    start
         .filter(|start| [0xe0_0000, 0xfc_0000].contains(start))
-        .map(|start| u64::from(start)..u64::from(start) + image.len() as u64))
+        .map(|start| u64::from(start)..u64::from(start) + image.len() as u64)
+}
+
+/// Refuse a file that is already there, before anything is done for it.
+fn free(file: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(file) {
+        Ok(_) => Err(format!(
+            "{}: it is already there, and is not written over",
+            file.display()
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Write a file the agent named: never over one that came meanwhile, and whole or not at all.
+fn keep(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    let refused = |why| format!("{}: not written: {why}", file.display());
+    let mut kept = File::create_new(file).map_err(refused)?;
+    kept.write_all(bytes).map_err(|why| {
+        let _ = fs::remove_file(file);
+        refused(why)
+    })
+}
+
+/// What Hatari has against a command: its warnings and its errors.
+fn said(told: &str) -> String {
+    let said = |line: &&str| line.starts_with("WARN") || line.starts_with("ERROR");
+    told.lines().filter(said).collect::<Vec<_>>().join("\n")
+}
+
+/// The state Hatari wrote, a gzip file, with the machine it is of in the comment of its
+/// header, which Hatari passes over.
+fn marked(mut state: Vec<u8>, kind: &str) -> Result<Vec<u8>, String> {
+    // The header, with nothing optional in it: ten bytes, the fourth of which says so.
+    if !state.starts_with(&[0x1f, 0x8b, 8, 0]) || state.len() < 10 {
+        return Err("its file is not of the form expected".into());
+    }
+    state[3] = 0x10;
+    state.splice(10..10, kind.bytes().chain([0]));
+    self::kind(&state)?;
+    Ok(state)
+}
+
+/// The machine a state is of, once the whole of it is checked against its checksum.
+fn kind(state: &[u8]) -> Result<String, String> {
+    let mut whole = GzDecoder::new(state);
+    let read = io::copy(&mut whole, &mut io::sink());
+    let kind = whole.header().and_then(|header| header.comment());
+    let Some(kind) = kind.filter(|kind| kind.starts_with(b"hatari ")) else {
+        return Err("it is not a state that save_state wrote".into());
+    };
+    read.map_err(|why| format!("it is damaged: {why}"))?;
+    Ok(String::from_utf8_lossy(kind).into())
 }
 
 /// The absolute path of a file that is there and can be read.
