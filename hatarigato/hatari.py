@@ -111,12 +111,6 @@ class Emulator:
     def savebin(self, path, address, length):
         self.debug("savebin %s $%x $%x" % (path, address, length))
 
-    def statesave(self, path):
-        self.debug("statesave %s" % path)
-
-    def stateload(self, path):
-        self.debug("stateload %s" % path)
-
     def symbols(self, path, text=None, data=None, bss=None):
         """Load a symbol file so `disasm` and `trace cpu_symbols` name routines.
 

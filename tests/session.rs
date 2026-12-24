@@ -48,6 +48,10 @@ registers() {{
     echo "00fc62bc 0801 0005                btst.l #\$0005,d1"
     echo "Next PC: 00fc62c0"
 }}
+# The state is the memory. It is loaded once the machine moves.
+statesave() {{ gzip -nc mem > "$1"; echo "INFO : Memory state file saved: $1"; }}
+stateload() {{ gzip -dc "$1" > mem; echo "INFO : Memory state file restored: $1"; }}
+step() {{ [ -n "$loading" ] && stateload "$loading"; loading=; }}
 mfp() {{
     for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
         "Interrupt A Pending" "Interrupt B Pending" "Interrupt A In-Service" \
@@ -78,6 +82,9 @@ debugger() {{
             b) breakpoint "$what" ;;
             r) registers ;;
             info) mfp ;;
+            statesave) statesave "$what" ;;
+            stateload) loading=$what ;;
+            s) step ;;
             savebin | loadbin)
                 set -- $(echo "$what" | tr -d '$')
                 case $word in
@@ -884,5 +891,140 @@ fn hardware_that_hatari_does_not_tell_whole_is_refused() {
         let refused = server.call("hardware", json!({})).unwrap_err();
         assert!(refused.starts_with(why), "{refused}");
         server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_saved_state_comes_back_in_this_session_and_in_a_later_one() {
+    let hatari = False::sound();
+    let file = json!({"file": hatari.path("a state.sav")});
+    let write = |bytes| json!({"address": "0x70000", "bytes": bytes});
+    let read = json!({"address": "0x70000", "length": 2});
+    let mut server = hatari.server();
+    for tool in ["save_state", "load_state"] {
+        let refused = server.call(tool, file.clone()).unwrap_err();
+        assert_eq!(refused, "no session is up");
+    }
+    server.call("start", hatari.request()).unwrap();
+    for tool in ["save_state", "load_state"] {
+        let refused = server.call(tool, file.clone()).unwrap_err();
+        assert_eq!(refused, "the machine is running");
+    }
+    server.call("freeze", json!({})).unwrap();
+    server.call("write_memory", write("1234")).unwrap();
+    let done = json!({"file": file["file"], "state": "frozen"});
+    assert_eq!(server.call("save_state", file.clone()).unwrap(), done);
+    let kept = fs::read(hatari.path("a state.sav")).unwrap();
+    // One that is there is never written over.
+    let refused = server.call("save_state", file.clone()).unwrap_err();
+    assert!(refused.contains("is already there"), "{refused}");
+    assert_eq!(fs::read(hatari.path("a state.sav")).unwrap(), kept);
+
+    server.call("write_memory", write("ffff")).unwrap();
+    assert_eq!(server.call("load_state", file.clone()).unwrap(), done);
+    let back = server.call("read_memory", read.clone()).unwrap();
+    assert_eq!(back["bytes"], "1234");
+    server.call("stop", json!({})).unwrap();
+
+    let mut server = frozen(&hatari);
+    server.call("load_state", file).unwrap();
+    assert_eq!(server.call("read_memory", read).unwrap()["bytes"], "1234");
+}
+
+#[test]
+fn a_state_of_another_machine_or_a_damaged_one_is_refused_and_costs_nothing() {
+    let hatari = False::sound();
+    let good = hatari.path("good.sav");
+    let mut server = frozen(&hatari);
+    server.call("save_state", json!({"file": good})).unwrap();
+    let whole = fs::read(&good).unwrap();
+    let mut flipped = whole.clone();
+    let middle = whole.len() / 2;
+    flipped[middle] ^= 0xff;
+    // As Hatari writes it, with nothing to say of which machine it is.
+    let bare = std::process::Command::new("sh")
+        .args(["-c", "gzip -dc \"$0\" | gzip -nc", &good])
+        .output()
+        .unwrap()
+        .stdout;
+    for (bytes, why) in [
+        (&b"no state"[..], "not a state that save_state wrote"),
+        (&bare, "not a state that save_state wrote"),
+        (&whole[..middle], "is damaged"),
+        (&flipped, "is damaged"),
+    ] {
+        let file = hatari.path("bad.sav");
+        fs::write(&file, bytes).unwrap();
+        let refused = server
+            .call("load_state", json!({"file": file}))
+            .unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(refused.contains(&file), "{refused}");
+    }
+    let none = json!({"file": hatari.path("none.sav")});
+    let refused = server.call("load_state", none).unwrap_err();
+    assert!(refused.contains("none.sav: No such file"), "{refused}");
+    let nowhere = json!({"file": hatari.path("nowhere/a.sav")});
+    let refused = server.call("save_state", nowhere).unwrap_err();
+    assert!(refused.contains("nowhere/a.sav: not written"), "{refused}");
+    server.call("registers", json!({})).unwrap();
+
+    fs::write(hatari.path("tos.img"), "another rom").unwrap();
+    for (key, value) in [
+        ("tos", json!(hatari.path("tos.img"))),
+        ("machine", json!("ste")),
+        ("memory_kib", json!(512)),
+    ] {
+        let mut request = hatari.request();
+        request[key] = value;
+        let mut server = hatari.server();
+        server.call("start", request).unwrap();
+        server.call("freeze", json!({})).unwrap();
+        let refused = server
+            .call("load_state", json!({"file": good}))
+            .unwrap_err();
+        assert!(
+            refused.contains("is of another machine: hatari 2.6.1, st, 1024 KiB"),
+            "{refused}"
+        );
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_state_that_hatari_does_not_save_or_load_is_no_success() {
+    for (fault, tool, why, left) in [
+        (
+            "statesave() { echo 'ERROR: Unable to save'; }",
+            "save_state",
+            "Hatari did not save the state:\nERROR: Unable to save",
+            true,
+        ),
+        (
+            "stateload() { echo 'ERROR: Unable to restore'; }",
+            "load_state",
+            "Hatari did not load the state:\nERROR: Unable to restore",
+            false,
+        ),
+        (
+            "stateload() { kill -ABRT $$; }",
+            "load_state",
+            "Hatari ended on its own: signal 6",
+            false,
+        ),
+    ] {
+        let hatari = False::with(SOUND, fault, "exit 0");
+        let mut server = frozen(&hatari);
+        let file = json!({"file": hatari.path("a.sav")});
+        if tool == "load_state" {
+            server.call("save_state", file.clone()).unwrap();
+        }
+        let refused = server.call(tool, file).unwrap_err();
+        assert!(refused.starts_with(why), "{refused}");
+        assert_eq!(server.call("registers", json!({})).is_ok(), left);
+        assert_eq!(
+            Path::new(&hatari.path("a.sav")).exists(),
+            tool == "load_state"
+        );
     }
 }

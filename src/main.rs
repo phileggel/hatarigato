@@ -120,6 +120,19 @@ struct Ran {
     met: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StateRequest {
+    /// Path of the file.
+    file: PathBuf,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Kept {
+    file: PathBuf,
+    state: State,
+}
+
 fn address(told: &str) -> Result<u32, String> {
     told.strip_prefix("0x")
         .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -279,6 +292,45 @@ impl Hatarigato {
         Ok(Json(Ran {
             state: State::Frozen,
             met,
+        }))
+    }
+
+    /// Save the whole state of the frozen machine, its floppy included, to a new file. One
+    /// that is already there is refused. The machine is then one instruction further, which is
+    /// where `load_state` brings it back.
+    #[tool]
+    async fn save_state(
+        &self,
+        Parameters(request): Parameters<StateRequest>,
+    ) -> Result<Json<Kept>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = hatari.save_state(&request.file).await;
+        over(&mut session, done)?;
+        Ok(Json(Kept {
+            file: request.file,
+            state: State::Frozen,
+        }))
+    }
+
+    /// Bring the frozen machine back to a state that `save_state` wrote, in this session or
+    /// an earlier one. The machine, its memory size, its ROM image and Hatari's version must be
+    /// the same, and the ROM image still where it was. It stays frozen. What it does next is the same after each load, except while
+    /// it uses the floppy drive, whose timing Hatari varies.
+    #[tool]
+    async fn load_state(
+        &self,
+        Parameters(request): Parameters<StateRequest>,
+    ) -> Result<Json<Kept>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = hatari.load_state(&request.file).await;
+        over(&mut session, done)?;
+        Ok(Json(Kept {
+            file: request.file,
+            state: State::Frozen,
         }))
     }
 
