@@ -18,9 +18,12 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 5. **Review.** Commit, so that new files are read too, then one `/code-review medium` of the
    branch. Settle each finding as `CLAUDE.md` says, and read the diff for what its rule 2
    bans.
-6. **Land.** One commit, its corrections as fixups. Push the branch, where the hook runs
-   the gate, and open the pull request that closes the issue. Move the
-   issue to In review. Once `Quality` is green and every finding is settled, squash it
+6. **Land.** One commit, its corrections as fixups. For the driver or a tool, a fixup made
+   after the live run means running it again. Push the branch, where the hook runs
+   the gate, and open the pull request that closes the issue. Its body holds one line per
+   finding of the review, with what became of it, or `review: no finding`; for the driver
+   or a tool, also the live run on the pushed commit: the command, the count of tests
+   passed and that commit. Move the issue to In review. Once `Quality` is green and every finding is settled, squash it
    into `main` under the commit's title and body:
    `gh pr merge <n> --squash --subject "<title> (#<n>)" --body "<body>"`.
 7. **Close.** One comment on the issue saying what was verified, and move it to Done.

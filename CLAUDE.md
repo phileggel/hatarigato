@@ -54,7 +54,10 @@ and this file and the project's documents hold only what is this project's own.
   wait with no bound, or one that hides the client's end; a panic that Hatari, a file or
   the client can cause; a `SAFETY` comment that a caller breaks; a test that cannot fail.
 - The branch is pushed and a pull request opened under the commit's title, naming the
-  issue it closes when it has one (`Closes #n`). Once the gate and
+  issue it closes when it has one (`Closes #n`). Its body holds one line per finding of
+  the review, with what became of it, or `review: no finding`. For a change to the driver
+  or to a tool, it also holds the live run made on the pushed commit: the command, the
+  count of tests passed and that commit. Once the gate and
   `Quality` are green and every finding is settled, the agent squashes it into `main`
   under that title, with the commit's body and nothing of its fixups. The owner reads no
   pull request: the review is what stands between a change and `main`.
