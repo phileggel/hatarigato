@@ -431,6 +431,16 @@ impl Hatari {
         done
     }
 
+    /// The number of frames since the machine was switched on or reset.
+    pub async fn frame(&mut self) -> Result<u64, String> {
+        let told = self.ask("e VBL").await?;
+        let Some(now) = decimal(&told) else {
+            let why = format!("the frame cannot be read in:\n{told}");
+            return Err(self.lost(&why).await);
+        };
+        Ok(now)
+    }
+
     async fn run(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
         // The breakpoints are numbered from 1, once none is left.
         self.ask("b all").await?;
@@ -447,11 +457,7 @@ impl Hatari {
                 said.join("\n").trim_end()
             ));
         }
-        let told = self.ask("e VBL").await?;
-        let Some(now) = decimal(&told) else {
-            let why = format!("the frame cannot be read in:\n{told}");
-            return Err(self.lost(&why).await);
-        };
+        let now = self.frame().await?;
         let last = now + u64::from(frames) - 1;
         // A reset of the machine, from the window, sets its frame counter back.
         for bound in [format!("VBL > {last}"), format!("VBL < {now}")] {

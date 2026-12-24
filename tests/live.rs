@@ -322,3 +322,40 @@ fn a_refused_save_or_load_costs_nothing() {
     server.call("load_state", file).unwrap();
     server.call("registers", json!({})).unwrap();
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_script_replays_the_same_from_a_saved_state() {
+    let held = tempfile::tempdir().unwrap();
+    let file = json!({"file": held.path().join("a.sav")});
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    server.call("save_state", file.clone()).unwrap();
+    let text = r#"
+        local seen = {}
+        for i = 1, 20 do
+            assert(run_until("($4ba).l ! ($4ba).l", 50))
+            seen[i] = registers()
+            seen[i].ticks = string.unpack(">I4", read_memory(0x4ba, 4))
+        end
+        write_memory(0x70000, "\x12\x34")
+        seen.last = nil
+        return {seen = seen, mode = hardware()[0xff8260], held = read_memory(0x70000, 2):byte(2)}"#;
+    let first = server.call("script", json!({ "script": text })).unwrap();
+    assert_eq!(first["returned"]["held"], 0x34);
+    assert_eq!(first["returned"]["mode"], 0);
+    let ticks = |n: usize| first["returned"]["seen"][n]["ticks"].as_u64().unwrap();
+    assert!(ticks(19) > ticks(0));
+    server.call("load_state", file).unwrap();
+    assert_eq!(
+        server.call("script", json!({ "script": text })).unwrap(),
+        first
+    );
+    // One that calls without an end is stopped, and the session goes on.
+    let ever = json!({"script": "\nwhile true do read_memory(0, 1) end"});
+    let refused = server.call("script", ever).unwrap_err();
+    let why = "script:2: the script makes more than 10000 calls\nThe machine is frozen.";
+    assert_eq!(refused, why);
+    server.call("registers", json!({})).unwrap();
+}

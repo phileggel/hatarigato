@@ -8,14 +8,20 @@ agent can ask an Atari ST many questions for the price of one boot.
 Exploring. A script that boots Hatari, asks one thing and quits pays the boot every time.
 Here the machine stays up: freeze it, read it, change it, let it run, ask again.
 
-A finding made through it cannot be rerun, so it is not evidence. What is worth keeping
-still ends as a script or a test in the project that needed it.
+A finding made by hand through it cannot be rerun, so it is not evidence. What is worth
+keeping ends as a script or a test in the project that needed it.
+
+A Lua script given to `script` can be kept and run again. From the same saved state it
+proves what the machine does from there, with that ROM image and that version of Hatari.
+From a new boot it proves less: two boots do not run alike, so its result can differ. The
+same holds from a saved state while the machine uses the floppy drive. The state is a file
+beside the script: without it, the script alone replays nothing.
 
 ## Tools
 
 | Group | Tools |
 |---|---|
-| Session | start, with a floppy image; stop; freeze; resume |
+| Session | start, with a floppy image; stop; freeze; resume; a Lua script that does many of these calls in one |
 | Machine | read and write memory; registers; how the hardware is set, on an ST or a Mega ST; run to a breakpoint; press a key |
 | State | save; load |
 | Screen | an exact capture, rebuilt from video memory |
@@ -37,7 +43,7 @@ A ROM image is needed too: [EmuTOS](https://emutos.sourceforge.io/) is free.
 
 It is one program, written in Rust on the official MCP SDK, with nothing else to install.
 Take `hatarigato` from the [releases](https://github.com/phileggel/hatarigato/releases), or
-build a version from source:
+build a version from source, which takes a C compiler for Lua:
 
     cargo install --git https://github.com/phileggel/hatarigato --tag <version>
 
