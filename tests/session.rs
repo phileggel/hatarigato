@@ -54,6 +54,7 @@ registers() {{
 statesave() {{ gzip -nc mem > "$1"; echo "INFO : Memory state file saved: $1"; }}
 stateload() {{ gzip -dc "$1" > mem; echo "INFO : Memory state file restored: $1"; }}
 step() {{ [ -n "$loading" ] && stateload "$loading"; loading=; }}
+setopt() {{ echo "INFO : Inserted disk '$1' to drive A:."; }}
 mfp() {{
     for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
         "Interrupt A Pending" "Interrupt B Pending" "Interrupt A In-Service" \
@@ -87,6 +88,7 @@ debugger() {{
             statesave) statesave "$what" ;;
             stateload) loading=$what ;;
             s) step ;;
+            setopt) setopt "${{what#--disk-a }}" ;;
             savebin | loadbin)
                 set -- $(echo "$what" | tr -d '$')
                 case $word in
@@ -1423,4 +1425,57 @@ fn a_read_kept_as_a_file_holds_the_bytes_and_answers_none() {
         "{refused}"
     );
     assert!(!Path::new(&file).exists());
+}
+
+#[test]
+fn a_floppy_is_changed_on_a_running_or_a_frozen_machine_which_stays_so() {
+    let keeps = "setopt() { cp \"$1\" seen; echo \"INFO : Inserted disk '$1' to drive A:.\"; }";
+    let hatari = False::with(SOUND, keeps, "exit 0");
+    let file = hatari.path("the second.st");
+    fs::write(&file, "second").unwrap();
+    let request = json!({ "file": file });
+    let mut server = hatari.server();
+    let refused = server.call("insert_floppy", request.clone()).unwrap_err();
+    assert_eq!(refused, "no session is up");
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    for state in ["running", "frozen"] {
+        let done = server.call("insert_floppy", request.clone()).unwrap();
+        assert_eq!(done, json!({"file": file, "state": state}));
+        assert_eq!(fs::read(folder.join("seen")).unwrap(), b"second");
+        fs::remove_file(folder.join("seen")).unwrap();
+        // The Hatari that tried it is gone.
+        assert_eq!(children(server.child.id()).len(), 1);
+        assert_eq!(hatari.sessions(), 1);
+        if state == "running" {
+            server.call("freeze", json!({})).unwrap();
+        }
+    }
+    let none = json!({"file": hatari.path("none.st")});
+    let refused = server.call("insert_floppy", none).unwrap_err();
+    assert!(refused.contains("none.st: No such file"), "{refused}");
+    server.call("registers", json!({})).unwrap();
+}
+
+#[test]
+fn a_floppy_that_hatari_does_not_take_is_no_success() {
+    let hatari = False::with(
+        SOUND,
+        "setopt() { echo 'INFO : content unrecognized'; }",
+        "exit 0",
+    );
+    let file = hatari.path("a.st");
+    fs::write(&file, "a").unwrap();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let refused = server
+        .call("insert_floppy", json!({ "file": file }))
+        .unwrap_err();
+    assert!(
+        refused.starts_with("Hatari did not take the floppy image"),
+        "{refused}"
+    );
+    // The machine still runs.
+    server.call("freeze", json!({})).unwrap();
 }
