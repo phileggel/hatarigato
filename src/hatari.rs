@@ -141,27 +141,42 @@ const HELD: [(u32, usize, u16, &str); 5] = [
 ];
 const PALETTE: u32 = 0xff8240;
 
-/// The registers of the MFP: the address, what `info mfp` calls it, the name. Hatari's memory
-/// is out of date for some.
-const MFP: [(u32, &str, &str); 18] = [
-    (0xfffa03, "Active Edge", "active edge"),
-    (0xfffa05, "Data Direction", "data direction"),
-    (0xfffa07, "Interrupt A Enable", "interrupt enable A"),
-    (0xfffa09, "Interrupt B Enable", "interrupt enable B"),
-    (0xfffa0b, "Interrupt A Pending", "interrupt pending A"),
-    (0xfffa0d, "Interrupt B Pending", "interrupt pending B"),
-    (0xfffa0f, "Interrupt A In-Service", "interrupt in service A"),
-    (0xfffa11, "Interrupt B In-Service", "interrupt in service B"),
-    (0xfffa13, "Interrupt A Mask", "interrupt mask A"),
-    (0xfffa15, "Interrupt B Mask", "interrupt mask B"),
-    (0xfffa17, "Vector", "vector"),
-    (0xfffa19, "Timer A Control", "timer A control"),
-    (0xfffa1b, "Timer B Control", "timer B control"),
-    (0xfffa1d, "Timer C/D Control", "timers C and D control"),
-    (0xfffa1f, "Timer A Data", "timer A reload"),
-    (0xfffa21, "Timer B Data", "timer B reload"),
-    (0xfffa23, "Timer C Data", "timer C reload"),
-    (0xfffa25, "Timer D Data", "timer D reload"),
+/// The registers of the MFP: the address, the bits there are, what `info mfp`
+/// calls it, the name. Hatari's memory is out of date for some.
+const MFP: [(u32, u8, &str, &str); 18] = [
+    (0xfffa03, 0xff, "Active Edge", "active edge"),
+    (0xfffa05, 0xff, "Data Direction", "data direction"),
+    (0xfffa07, 0xff, "Interrupt A Enable", "interrupt enable A"),
+    (0xfffa09, 0xff, "Interrupt B Enable", "interrupt enable B"),
+    (0xfffa0b, 0xff, "Interrupt A Pending", "interrupt pending A"),
+    (0xfffa0d, 0xff, "Interrupt B Pending", "interrupt pending B"),
+    (
+        0xfffa0f,
+        0xff,
+        "Interrupt A In-Service",
+        "interrupt in service A",
+    ),
+    (
+        0xfffa11,
+        0xff,
+        "Interrupt B In-Service",
+        "interrupt in service B",
+    ),
+    (0xfffa13, 0xff, "Interrupt A Mask", "interrupt mask A"),
+    (0xfffa15, 0xff, "Interrupt B Mask", "interrupt mask B"),
+    (0xfffa17, 0xf8, "Vector", "vector"),
+    (0xfffa19, 0x0f, "Timer A Control", "timer A control"),
+    (0xfffa1b, 0x0f, "Timer B Control", "timer B control"),
+    (
+        0xfffa1d,
+        0x77,
+        "Timer C/D Control",
+        "timers C and D control",
+    ),
+    (0xfffa1f, 0xff, "Timer A Data", "timer A reload"),
+    (0xfffa21, 0xff, "Timer B Data", "timer B reload"),
+    (0xfffa23, 0xff, "Timer C Data", "timer C reload"),
+    (0xfffa25, 0xff, "Timer D Data", "timer D reload"),
 ];
 
 pub struct Hatari {
@@ -519,7 +534,7 @@ impl Hatari {
             });
         }
         let told = self.ask("info mfp").await?;
-        for (address, label, name) in MFP {
+        for (address, bits, label, name) in MFP {
             let value = told
                 .lines()
                 .find_map(|line| line.strip_prefix(label)?.strip_prefix(':'))
@@ -528,7 +543,7 @@ impl Hatari {
             registers.push(Register {
                 address: format!("0x{address:08x}"),
                 name: name.into(),
-                value: format!("0x{value:02x}"),
+                value: format!("0x{:02x}", value & bits),
             });
         }
         registers.sort_by(|a, b| a.address.cmp(&b.address));
@@ -1114,7 +1129,7 @@ mod tests {
 
         // The machine sets registers, then reads each one back, and loops. What it read is
         // at $71000 on.
-        let set: [(u32, u32); 10] = [
+        let set: [(u32, u32); 11] = [
             (0xffff8201, 0x07),
             (0xffff8203, 0x80),
             (0xffff820a, 0x02),
@@ -1123,7 +1138,8 @@ mod tests {
             (0xfffffa13, 0x20),
             (0xfffffa1f, 0x7b),
             (0xfffffa19, 0x07),
-            (0xfffffa17, 0x40),
+            (0xfffffa17, 0x47),
+            (0xfffffa1d, 0xff),
             (0xfffffa15, 0x00),
         ];
         let mut program: Vec<u8> = Vec::new();
@@ -1165,12 +1181,18 @@ mod tests {
         };
         let read = hatari.read_memory(0x71000, set.len()).await.unwrap();
         for ((address, value), read) in set.into_iter().zip(read) {
-            assert_eq!(told(address), value, "{address:x}");
+            // The vector has five bits, and timers C and D three each.
+            let has = match address {
+                0xfffffa17 => 0xf8,
+                0xfffffa1d => 0x77,
+                _ => 0xff,
+            };
+            assert_eq!(told(address), value & has, "{address:x}");
             // The timer counts; the synchronisation and the resolution have two bits.
             match address {
                 0xfffffa1f => assert_ne!(u32::from(read), value),
                 0xffff820a | 0xffff8260 => assert_eq!(u32::from(read) & 3, value),
-                _ => assert_eq!(u32::from(read), value, "{address:x}"),
+                _ => assert_eq!(u32::from(read) & has, value & has, "{address:x}"),
             }
         }
         assert_eq!(told(0xffff8242), 0x635);
