@@ -664,21 +664,21 @@ mod tests {
         assert_eq!(seen[2], seen[3]);
     }
 
-    /// Put a program at $70000 and let it run for a while.
-    async fn run(hatari: &mut Hatari, program: &str) {
+    /// Put a program at $70000 and let it run.
+    async fn run(hatari: &mut Hatari, program: &str) -> Result<(), String> {
         hatari.freeze().await.unwrap();
         for command in [&format!("w $70000 {program}"), "r pc=$70000", "r sr=$2700"] {
             hatari.ask(command).await.unwrap();
         }
-        hatari.resume().await.unwrap();
-        sleep(Duration::from_millis(500)).await;
+        hatari.resume().await
     }
 
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS"]
     async fn a_processor_that_waits_for_ever_can_be_frozen() {
         let mut hatari = started().await;
-        run(&mut hatari, "$4e $72 $27 $00").await; // stop #$2700
+        run(&mut hatari, "$4e $72 $27 $00").await.unwrap(); // stop #$2700
+        sleep(Duration::from_millis(500)).await;
         hatari.freeze().await.unwrap();
         assert_eq!(hatari.registers().await.unwrap().pc, "0x00070000");
     }
@@ -688,9 +688,8 @@ mod tests {
     async fn a_processor_that_halts_is_told_with_the_reason() {
         let mut hatari = started().await;
         // movea.l #1,a7; move.w d0,-(a7): a fault, and no stack to tell it on.
-        run(&mut hatari, "$2e $7c 0 0 0 1 $3f 0").await;
-        let why = hatari.freeze().await.unwrap_err();
+        let why = run(&mut hatari, "$2e $7c 0 0 0 1 $3f 0").await.unwrap_err();
         assert!(why.starts_with("Hatari does not answer"), "{why}");
-        assert!(why.contains("CPU halted"), "{why}");
+        assert!(why.contains("Halt dialog"), "{why}");
     }
 }
