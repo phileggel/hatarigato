@@ -1,7 +1,7 @@
 # CLAUDE.md
 
-An MCP server that keeps one Hatari (Atari ST) session open for an agent. What it does and
-its first version are in `README.md`. This file is how the work is done.
+An MCP server that keeps one Hatari (Atari ST) session open for an agent. `README.md` is
+the target: what the product is once built. This file is how the work is done.
 
 ## Rules
 
@@ -40,4 +40,5 @@ GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready
 taken from the top, then **In progress** and **Done**. An issue ends with its *Done when*.
 Issues are public, whatever the board is. `/next-issue` takes one from Ready to closed.
 
-Every file says what is, and never how it came to be; `git log` holds that.
+`README.md` changes only when the target does, never to report progress: what is built and
+what is left is in the issues. No file tells how it came to be; `git log` holds that.
