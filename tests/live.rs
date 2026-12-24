@@ -128,3 +128,55 @@ fn the_frozen_machine_does_not_move_and_the_resumed_one_does() {
     let stopped = server.call("stop", json!({})).unwrap();
     assert_eq!(stopped, json!({"ended": "quit", "status": "exit code 0"}));
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn memory_reads_the_same_twice_and_holds_what_is_written() {
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    let mut read = |address: &str, length: usize| {
+        let request = json!({"address": address, "length": length});
+        server
+            .call("read_memory", request)
+            .map(|read| read["bytes"].clone())
+    };
+    let counter = read("0x4ba", 4).unwrap();
+    let all = read("0x0", 1024 * 1024).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(read("0x4ba", 4).unwrap(), counter);
+    assert_eq!(read("0x0", 1024 * 1024).unwrap(), all);
+
+    // The ROM is the image, at the place its header gives.
+    let image = fs::read(tos()).unwrap();
+    let start: String = image[..48].iter().map(|b| format!("{b:02x}")).collect();
+    let base = u32::from_be_bytes(image[8..12].try_into().unwrap());
+    assert_eq!(read(&format!("{base:#x}"), 48).unwrap(), start);
+    let refused = read(&format!("{:#x}", base as usize + image.len()), 1).unwrap_err();
+    assert!(refused.contains("nor in ROM"), "{refused}");
+    // Hatari would answer zeros.
+    let refused = read("0x100000", 1).unwrap_err();
+    assert!(refused.contains("is not all in RAM"), "{refused}");
+
+    // Far more than one command of the debugger takes, and from an odd address.
+    let long: String = (0..5000u32)
+        .map(|n| format!("{:02x}", n * 7 % 251))
+        .collect();
+    let write = |address: &str| json!({"address": address, "bytes": long});
+    assert_eq!(
+        server.call("write_memory", write("0x70001")).unwrap(),
+        json!({"address": "0x00070001", "length": 5000})
+    );
+    let request = json!({"address": "0x70001", "length": 5000});
+    let back = server.call("read_memory", request).unwrap();
+    assert_eq!(back["bytes"], long.as_str());
+    let refused = server.call("write_memory", write(&format!("{base:#x}")));
+    assert!(refused.unwrap_err().contains("is not all in RAM"));
+
+    server.call("resume", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    server.call("freeze", json!({})).unwrap();
+    let request = json!({"address": "0x4ba", "length": 4});
+    let later = server.call("read_memory", request).unwrap();
+    assert_ne!(later["bytes"], counter);
+}

@@ -25,8 +25,12 @@ impl Server {
     }
 
     pub fn start_with(env: &[(&str, &str)]) -> Self {
+        Self::start_in(".", env)
+    }
+
+    pub fn start_in(folder: &str, env: &[(&str, &str)]) -> Self {
         let (sender, lines) = channel();
-        let mut server = Self::start_read_by(env, |stdout| {
+        let mut server = Self::start_read_by(folder, env, |stdout| {
             thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     if sender.send(line).is_err() {
@@ -39,8 +43,13 @@ impl Server {
         server
     }
 
-    pub fn start_read_by(env: &[(&str, &str)], reader: impl FnOnce(ChildStdout)) -> Self {
+    pub fn start_read_by(
+        folder: &str,
+        env: &[(&str, &str)],
+        reader: impl FnOnce(ChildStdout),
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hatarigato"))
+            .current_dir(folder)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

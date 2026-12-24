@@ -1,7 +1,9 @@
 //! One Hatari process: started, asked, ended.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -120,6 +122,9 @@ pub struct Hatari {
     pub version: String,
     pub frozen: bool,
     marker: u32,
+    /// The addresses of its RAM and, when the image says where it goes, of its ROM.
+    ram: Range<u64>,
+    rom: Option<Range<u64>>,
 }
 
 impl Hatari {
@@ -127,6 +132,7 @@ impl Hatari {
         let exe = env::var_os("HATARI").unwrap_or_else(|| "hatari".into());
         let version = version(&exe).await?;
         let tos = readable(&settings.tos)?;
+        let rom = rom(&tos)?;
         if settings.window && !has_display() {
             return Err("no display to show Hatari's window on: \
                         neither $DISPLAY nor $WAYLAND_DISPLAY is set"
@@ -143,7 +149,7 @@ impl Hatari {
             .try_clone()
             .map_err(|why| format!("no pipe: {why}"))?;
 
-        let mut command = Command::new(&exe);
+        let mut command = Command::new(from_here(Path::new(&exe)));
         command
             .arg("--tos")
             .arg(&tos)
@@ -156,7 +162,11 @@ impl Hatari {
             // The user's own Hatari settings would change the machine unseen. X finds its
             // key through HOME too, unless told where it is.
             .env("HOME", folder.path())
-            .env("XAUTHORITY", xauthority())
+            // Its debugger takes no file name with a space: the session's files are named
+            // from here.
+            .current_dir(folder.path())
+            .env("XAUTHORITY", from_here(&xauthority()))
+            .env("PATH", path_from_here())
             // Named, because SDL left to itself runs with no window and says nothing when
             // the display cannot be opened.
             .env(
@@ -195,6 +205,8 @@ impl Hatari {
             version,
             frozen: false,
             marker: 0,
+            ram: 0..u64::from(settings.memory_kib) * 1024,
+            rom,
         };
         if let Err(why) = hatari.ready(settings.floppy.is_some()).await {
             let _ = hatari.end().await;
@@ -228,7 +240,7 @@ impl Hatari {
             .unwrap_or_else(|_| Err("Hatari does not answer".into()))?;
         // A script that starts Hatari and waits for it would hide it: what ends the script
         // leaves Hatari running.
-        if !self.child.id().is_some_and(|pid| holds(pid, &self.fifo)) {
+        if !self.child.id().is_some_and(|pid| has_open(pid, &self.fifo)) {
             return Err("$HATARI starts Hatari as another process: \
                         name Hatari itself, or a script that ends in `exec`"
                 .into());
@@ -273,8 +285,8 @@ impl Hatari {
         timeout(ANSWER, waited).await.unwrap_or(Err(Silence::Mute))
     }
 
-    /// Stop the machine between two instructions. An error, here and below, is a session
-    /// that is over: the state of a Hatari that does not answer cannot be known.
+    /// Stop the machine between two instructions. A Hatari that does not answer is ended,
+    /// here and below: its state cannot be known.
     pub async fn freeze(&mut self) -> Result<(), String> {
         let from = self.output.end();
         // A condition that always holds: the debugger opens at the next instruction, and
@@ -319,6 +331,76 @@ impl Hatari {
                 Err(self.lost(&why).await)
             }
         }
+    }
+
+    /// Refuse what is not all in the machine's memory. Hatari does not: it reads zeros
+    /// there, and it writes over the ROM.
+    pub fn holds(&self, address: u32, length: usize, written: bool) -> Result<(), String> {
+        let start = u64::from(address);
+        let end = start.saturating_add(length as u64);
+        let within = |held: &Range<u64>| held.start <= start && end <= held.end;
+        // The first eight bytes are the ROM's, seen a second time.
+        let ram = if written {
+            8..self.ram.end
+        } else {
+            self.ram.clone()
+        };
+        let rom = self.rom.as_ref().filter(|_| !written);
+        if length == 0 {
+            return Err("nothing to read or write: the length is 0".into());
+        }
+        if within(&ram) || rom.is_some_and(within) {
+            return Ok(());
+        }
+        let mut why = format!(
+            "0x{start:08x} to 0x{end:08x} is not all in RAM, 0x{:08x} to 0x{:08x}",
+            ram.start, ram.end
+        );
+        if let Some(rom) = rom {
+            why += &format!(", nor in ROM, 0x{:08x} to 0x{:08x}", rom.start, rom.end);
+        }
+        Err(why)
+    }
+
+    /// Read the memory of the frozen machine.
+    pub async fn read_memory(&mut self, address: u32, length: usize) -> Result<Vec<u8>, String> {
+        let file = self.folder.path().join("read");
+        // What an earlier read left must not be taken for this one.
+        if let Err(why) = fs::remove_file(&file)
+            && why.kind() != ErrorKind::NotFound
+        {
+            return Err(format!("the file of an earlier read stays: {why}"));
+        }
+        let told = self
+            .ask(&format!("savebin read ${address:x} ${length:x}"))
+            .await?;
+        let bytes = fs::read(&file).map_err(|why| format!("nothing was read: {why}\n{told}"))?;
+        if bytes.len() != length {
+            return Err(format!("{} bytes were read, and not {length}", bytes.len()));
+        }
+        Ok(bytes)
+    }
+
+    /// Write to the memory of the frozen machine, and read it back.
+    pub async fn write_memory(&mut self, address: u32, bytes: &[u8]) -> Result<(), String> {
+        fs::write(self.folder.path().join("write"), bytes)
+            .map_err(|why| format!("nothing was written: {why}"))?;
+        self.ask(&format!("loadbin write ${address:x}")).await?;
+        let held = self.read_memory(address, bytes.len()).await?;
+        match (address..)
+            .zip(bytes.iter().zip(&held))
+            .find(|(_, (new, held))| new != held)
+        {
+            None => Ok(()),
+            Some((at, (new, held))) => Err(format!(
+                "the write did not land: 0x{at:08x} holds 0x{held:02x}, and not 0x{new:02x}"
+            )),
+        }
+    }
+
+    /// Whether Hatari is gone, and the session with it.
+    pub fn ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     /// What the debugger of the frozen machine answers to one command.
@@ -550,6 +632,18 @@ async fn version(exe: &std::ffi::OsStr) -> Result<String, String> {
     }
 }
 
+/// Where a ROM image goes: its header says it, eight bytes in. None when that is not a place
+/// an ST has for its ROM.
+fn rom(tos: &Path) -> Result<Option<Range<u64>>, String> {
+    let image = fs::read(tos).map_err(|why| format!("{}: {why}", tos.display()))?;
+    let start = image
+        .get(8..12)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    Ok(start
+        .filter(|start| [0xe0_0000, 0xfc_0000].contains(start))
+        .map(|start| u64::from(start)..u64::from(start) + image.len() as u64))
+}
+
 /// The absolute path of a file that is there and can be read.
 fn readable(file: &Path) -> Result<PathBuf, String> {
     let refused = |why| format!("{}: {why}", file.display());
@@ -572,7 +666,7 @@ fn copied(floppy: &Path, folder: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether a process has this file open.
-fn holds(pid: u32, file: &Path) -> bool {
+fn has_open(pid: u32, file: &Path) -> bool {
     // The kernel names a file with no link left in its path.
     let (Ok(open), Ok(file)) = (
         fs::read_dir(format!("/proc/{pid}/fd")),
@@ -588,6 +682,22 @@ fn has_display() -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// A path that still holds once Hatari has changed folder. A bare name is looked up in
+/// $PATH, and stays as it is.
+fn from_here(file: &Path) -> PathBuf {
+    if file.components().count() > 1 || file.starts_with(".") {
+        path::absolute(file).unwrap_or_else(|_| file.into())
+    } else {
+        file.into()
+    }
+}
+
+fn path_from_here() -> OsString {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let here = env::current_dir().unwrap_or_default();
+    env::join_paths(env::split_paths(&path).map(|entry| here.join(entry))).unwrap_or(path)
 }
 
 fn xauthority() -> PathBuf {

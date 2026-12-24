@@ -1,7 +1,7 @@
 """Hatari session control over the command FIFO.
 
 An Emulator speaks to one Hatari process: debugger commands (breakpoints,
-memory pokes, savebin, state save/load), screenshots, and exact framebuffer
+savebin, state save/load), screenshots, and exact framebuffer
 capture through the video base registers.
 """
 
@@ -107,44 +107,6 @@ class Emulator:
 
     def insert_disk(self, path, drive="a"):
         self.send("hatari-option --disk-%s %s" % (drive, path))
-
-    # The debugger caps a command at 64 arguments and, past that, answers
-    # "too many arguments" and writes NOTHING — a long write looks like it
-    # worked and silently did not. Where exactly the cap falls depends on how
-    # the command word and address are counted, so writes go out in comfortable
-    # 32-byte chunks rather than at the edge of it.
-    WRITE_CHUNK = 32
-
-    # How many `w` lines survive one open is not reliably more than one.
-    # Seven in a batch landed six; four landed two — and always in silence,
-    # so a poked record comes back part old, part new and the capture built
-    # on it is quietly wrong. One command per open, each drained, is the
-    # only thing that measured clean.
-    BATCH_LINES = 1
-
-    def write_chunks(self, *blocks):
-        """Several (address, data) pokes, split so none of them is lost.
-
-        A poke that spans more than one command — a record and the count
-        beside it — must ALL arrive, or the emulator is left in a state that
-        never existed and the capture built on it is quietly wrong."""
-        cmds = []
-        for address, data in blocks:
-            data = list(data)
-            cmds += [
-                "w $%x %s"
-                % (address + at,
-                   " ".join("$%02x" % b for b in data[at:at + self.WRITE_CHUNK]))
-                for at in range(0, len(data), self.WRITE_CHUNK)
-            ]
-        for at in range(0, len(cmds), self.BATCH_LINES):
-            self.debug(*cmds[at:at + self.BATCH_LINES])
-
-    def write_bytes(self, address, data):
-        self.write_chunks((address, data))
-
-    def write_word(self, address, value):
-        self.write_bytes(address, [(value >> 8) & 0xFF, value & 0xFF])
 
     def savebin(self, path, address, length):
         self.debug("savebin %s $%x $%x" % (path, address, length))
