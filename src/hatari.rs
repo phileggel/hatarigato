@@ -51,6 +51,9 @@ pub enum Machine {
     Falcon,
 }
 
+/// What Hatari writes when a breakpoint opens its debugger.
+const MATCHED: &str = "CPU breakpoint condition(s) matched";
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -250,7 +253,8 @@ impl Hatari {
 
     /// What Hatari wrote from a point on, once it has written the value of the marker.
     async fn answer(&mut self, from: usize, marker: u32) -> Result<String, Silence> {
-        let value = format!("#{marker} (dec)");
+        // To the end of the line: its tail would open the answer to the next command.
+        let value = format!("#{marker} (dec), ${marker:x} (hex)\n");
         let waited = async {
             loop {
                 let more = self.output.more.notified();
@@ -272,19 +276,23 @@ impl Hatari {
     /// Stop the machine between two instructions. An error, here and below, is a session
     /// that is over: the state of a Hatari that does not answer cannot be known.
     pub async fn freeze(&mut self) -> Result<(), String> {
-        let marker = self.marker();
         let from = self.output.end();
         // A condition that always holds: the debugger opens at the next instruction, and
         // only then reads its stdin.
-        let asked = self.send("hatari-debug b pc > 0 :once") == Ok(true)
-            && self.write(&format!("e {marker}")).await;
-        match self.answered(asked, from, marker).await {
-            Ok(_) => {
+        let mut asked = self.send("hatari-debug b pc > 0 :once") == Ok(true);
+        for _ in 0..2 {
+            let marker = self.marker();
+            asked = asked && self.write(&format!("e {marker}")).await;
+            let told = self.answered(asked, from, marker).await?;
+            if told.contains(MATCHED) {
                 self.frozen = true;
-                Ok(())
+                return Ok(());
             }
-            Err(why) => Err(why),
+            // The debugger was already open, by hand from the window, and the breakpoint is
+            // still to be read: let go of that one.
+            asked = self.write("c").await;
         }
+        Err(self.lost("Hatari does not stop where asked").await)
     }
 
     /// Let the frozen machine run again.
@@ -621,20 +629,24 @@ fn told(status: ExitStatus) -> String {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "needs a ROM image in $TOS"]
-    async fn the_200_hz_counter_stands_still_while_frozen() {
-        let mut hatari = Hatari::start(&Settings {
+    async fn started() -> Hatari {
+        let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
             machine: Machine::St,
             memory_kib: 1024,
             window: false,
-        })
-        .await
-        .unwrap();
-        // EmuTOS has started its counter.
+        };
+        let hatari = Hatari::start(&settings).await.unwrap();
+        // EmuTOS has started its 200 Hz counter.
         sleep(Duration::from_secs(2)).await;
+        hatari
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_200_hz_counter_stands_still_while_frozen() {
+        let mut hatari = started().await;
         let mut seen = Vec::new();
         for _ in 0..2 {
             hatari.freeze().await.unwrap();
@@ -650,5 +662,35 @@ mod tests {
         assert_eq!(seen[0], seen[1]);
         assert_ne!(seen[1], seen[2]);
         assert_eq!(seen[2], seen[3]);
+    }
+
+    /// Put a program at $70000 and let it run for a while.
+    async fn run(hatari: &mut Hatari, program: &str) {
+        hatari.freeze().await.unwrap();
+        for command in [&format!("w $70000 {program}"), "r pc=$70000", "r sr=$2700"] {
+            hatari.ask(command).await.unwrap();
+        }
+        hatari.resume().await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_processor_that_waits_for_ever_can_be_frozen() {
+        let mut hatari = started().await;
+        run(&mut hatari, "$4e $72 $27 $00").await; // stop #$2700
+        hatari.freeze().await.unwrap();
+        assert_eq!(hatari.registers().await.unwrap().pc, "0x00070000");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_processor_that_halts_is_told_with_the_reason() {
+        let mut hatari = started().await;
+        // movea.l #1,a7; move.w d0,-(a7): a fault, and no stack to tell it on.
+        run(&mut hatari, "$2e $7c 0 0 0 1 $3f 0").await;
+        let why = hatari.freeze().await.unwrap_err();
+        assert!(why.starts_with("Hatari does not answer"), "{why}");
+        assert!(why.contains("CPU halted"), "{why}");
     }
 }

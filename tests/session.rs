@@ -37,7 +37,7 @@ for word; do
     before=$word
 done
 quit() {{ {on_quit}; }}
-value() {{ echo "= %1 (bin), #$1 (dec), \$$1 (hex)"; }}
+value() {{ printf '= %%1 (bin), #%d (dec), $%x (hex)\n' "$1" "$1"; }}
 registers() {{
     echo "  D0 00000001   D1 00000002   D2 00000003   D3 00000004 "
     echo "  D4 00000005   D5 00000006   D6 00000007   D7 FFFFFFFF "
@@ -52,7 +52,7 @@ registers() {{
 debugger() {{
     while read -r word what; do
         case $word in
-            e) if [ "$what" = pc ]; then value fc62bc; else value "$what"; fi ;;
+            e) if [ "$what" = pc ]; then value 0xfc62bc; else value "$what"; fi ;;
             r) registers ;;
             c) return ;;
             quit) quit ;;
@@ -64,7 +64,7 @@ exec 3<>"$fifo"
 {first}
 while read -r _ word value <&3; do
     [ "$word" = e ] && value "$value"
-    [ "$word" = b ] && debugger
+    [ "$word" = b ] && {{ echo "1. CPU breakpoint condition(s) matched 1 times."; debugger; }}
     [ "$word" = quit ] && quit
 done
 "#
@@ -514,4 +514,40 @@ fn a_hatari_that_falls_while_asked_is_told() {
         fell.starts_with("Hatari ended on its own: signal 11"),
         "{fell}"
     );
+}
+
+#[test]
+fn an_answer_cut_in_two_is_read_whole() {
+    let halves = r#"
+value() {
+    printf '= %%1 (bin), #%d (dec)' "$1"; sleep 0.05
+    printf ', $%x (hex)\n' "$1"
+}"#;
+    let hatari = False::with(SOUND, halves, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    let registers = server.call("registers", json!({})).unwrap();
+    assert_eq!(registers["pc"], "0x00fc62bc");
+}
+
+#[test]
+fn a_debugger_opened_by_hand_is_not_taken_for_a_freeze() {
+    // It opens once the machine runs, and leaves the fifo unread.
+    let by_hand = r#"
+value() {
+    printf '= %%1 (bin), #%d (dec), $%x (hex)\n' "$1" "$1"
+    [ -z "$opened" ] && { opened=1; debugger; }
+}"#;
+    let hatari = False::with(SOUND, by_hand, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    for _ in 0..2 {
+        server.call("freeze", json!({})).unwrap();
+        server.call("registers", json!({})).unwrap();
+        assert_eq!(
+            server.call("resume", json!({})).unwrap(),
+            json!({"state": "running"})
+        );
+    }
 }
