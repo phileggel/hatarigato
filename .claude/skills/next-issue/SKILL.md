@@ -15,7 +15,7 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 4. **Run it for real.** For the driver or a tool:
    `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`. Ask where a ROM image is
    if none is known. A step that was not run is reported as not run.
-5. **Review.** One pass of `python-reviewer`, with one or two precise questions. Fix each
+5. **Review.** One pass of `reviewer`, with one or two precise questions. Fix each
    finding, or put it to the owner.
 6. **Land.** One commit, its corrections as fixups. Push the branch, where the hook runs
    the gate, and open the pull request that closes the issue. Move the

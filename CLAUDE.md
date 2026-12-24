@@ -44,7 +44,7 @@ and this file and the project's documents hold only what is this project's own.
   it removes that part.
 - A change to the driver or to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
-- Every change gets one pass of `python-reviewer` before it is pushed: code, a script or a
+- Every change gets one pass of `reviewer` before it is pushed: code, a script or a
   document. Each finding is fixed, or declined by the owner.
 - The branch is pushed and a pull request opened under the commit's title, naming the
   issue it closes when it has one (`Closes #n`). Once the gate and

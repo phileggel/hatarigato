@@ -1,5 +1,5 @@
 ---
-name: python-reviewer
+name: reviewer
 description: One fast bug pass over a diff before it is pushed, whether code, a script or a document. Reports what gives a wrong answer, hangs or crashes, a statement the repository contradicts, and any leak of a game or a private project. Read-only.
 tools: Bash, Read, Glob
 model: inherit
@@ -18,6 +18,13 @@ Look first for the shapes this code is prone to:
   read, a debugger command that was dropped, a timeout reported as an answer.
 - **A state believed and not checked**: a machine called frozen that is still running, a
   process left behind, a wait with no bound.
+- **A call cut short**: cancelled, or its client gone, at each `.await`. What does the
+  session believe afterwards, and what does the next call meet?
+- **A server that falls**: an `unwrap`, an `expect`, an index or an overflow that something
+  read from Hatari, a file or the client can reach.
+- **`unsafe`**: what its `SAFETY` comment claims, checked against every caller and thread.
+- **A lock held or a wait begun** that keeps the other calls, or the end of the client,
+  from being seen.
 - **A check that cannot fail**: change what the test names and confirm it goes red.
 - **A statement the repository does not bear out**, in a document or a comment: a command
   that fails as written, a path that does not resolve, a rule a hook contradicts.
