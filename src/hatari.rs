@@ -1,11 +1,12 @@
 //! One Hatari process: started, asked, ended.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,7 @@ pub struct Hatari {
     machine: Machine,
     /// What a state must have been saved on to be loaded here.
     kind: String,
+    tos: PathBuf,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -209,13 +211,11 @@ impl Hatari {
         let tos = readable(&settings.tos)?;
         let image = fs::read(&tos).map_err(|why| format!("{}: {why}", tos.display()))?;
         let rom = rom(&image);
-        let mut sum = Crc::new();
-        sum.update(&image);
         let kind = format!(
             "hatari {version}, {}, {} KiB, rom {:08x}",
             settings.machine.name(),
             settings.memory_kib,
-            sum.sum()
+            sum(&image)
         );
         if settings.window && !has_display() {
             return Err("no display to show Hatari's window on: \
@@ -241,6 +241,8 @@ impl Hatari {
             .args(["--memsize", &settings.memory_kib.to_string()])
             .args(["--fast-boot", "on", "--sound", "off"])
             .args(["--confirm-quit", "off", "--statusbar", "off"])
+            // It would else keep to itself a message that is the same as the one before.
+            .arg("--msg-repeat")
             .arg("--cmd-fifo")
             .arg(&fifo)
             // The user's own Hatari settings would change the machine unseen. X finds its
@@ -289,6 +291,7 @@ impl Hatari {
             version,
             machine: settings.machine,
             kind,
+            tos: tos.clone(),
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -647,7 +650,7 @@ impl Hatari {
         }
         let state = fs::read(&file)
             .map_err(|why| why.to_string())
-            .and_then(|state| marked(state, &self.kind))
+            .and_then(|state| marked(state, &self.kind, &self.tos))
             .map_err(|why| format!("Hatari did not save the state: {why}"))?;
         keep(to, &state)?;
         self.ask("s").await.map(drop)
@@ -659,10 +662,21 @@ impl Hatari {
         let state = fs::read(readable(from)?).map_err(|why| refused(&why))?;
         // Hatari does not look at the checksum, nor whose state it is: it would go on with a
         // machine that never was.
-        let kind = kind(&state).map_err(|why| refused(&why))?;
+        let (kind, tos) = kind(&state).map_err(|why| refused(&why))?;
         if kind != self.kind {
             let why = format!("is of another machine: {kind}. This one is {}", self.kind);
             return Err(format!("{} {why}", from.display()));
+        }
+        // Hatari opens the ROM image again, where it was, and does not live without it.
+        let image = fs::read(&tos).map_err(|why| {
+            refused(&format!(
+                "its ROM image is needed: {}: {why}",
+                tos.display()
+            ))
+        })?;
+        if !kind.ends_with(&format!("{:08x}", sum(&image))) {
+            let why = "is no longer the ROM image it was saved with";
+            return Err(refused(&format!("{} {why}", tos.display())));
         }
         fs::write(self.folder.path().join("load"), state)
             .map_err(|why| format!("nothing was loaded: {why}"))?;
@@ -897,7 +911,7 @@ async fn collect(mut reader: pipe::Receiver, output: Arc<Output>) {
 }
 
 /// The version `exe` gives of itself, if it is recent enough.
-async fn version(exe: &std::ffi::OsStr) -> Result<String, String> {
+async fn version(exe: &OsStr) -> Result<String, String> {
     let name = exe.display();
     let mut command = Command::new(exe);
     command
@@ -969,29 +983,41 @@ fn said(told: &str) -> String {
     told.lines().filter(said).collect::<Vec<_>>().join("\n")
 }
 
-/// The state Hatari wrote, a gzip file, with the machine it is of in the comment of its
-/// header, which Hatari passes over.
-fn marked(mut state: Vec<u8>, kind: &str) -> Result<Vec<u8>, String> {
+fn sum(image: &[u8]) -> u32 {
+    let mut sum = Crc::new();
+    sum.update(image);
+    sum.sum()
+}
+
+/// The state Hatari wrote, a gzip file, with the machine it is of and the path of its ROM
+/// image in the comment of its header, which Hatari passes over.
+fn marked(mut state: Vec<u8>, kind: &str, tos: &Path) -> Result<Vec<u8>, String> {
     // The header, with nothing optional in it: ten bytes, the fourth of which says so.
     if !state.starts_with(&[0x1f, 0x8b, 8, 0]) || state.len() < 10 {
         return Err("its file is not of the form expected".into());
     }
     state[3] = 0x10;
-    state.splice(10..10, kind.bytes().chain([0]));
+    let comment = [kind.as_bytes(), b"\n", tos.as_os_str().as_bytes(), b"\0"].concat();
+    state.splice(10..10, comment);
     self::kind(&state)?;
     Ok(state)
 }
 
-/// The machine a state is of, once the whole of it is checked against its checksum.
-fn kind(state: &[u8]) -> Result<String, String> {
+/// The machine a state is of and the path of its ROM image, once the whole of it is checked
+/// against its checksum.
+fn kind(state: &[u8]) -> Result<(String, PathBuf), String> {
     let mut whole = GzDecoder::new(state);
     let read = io::copy(&mut whole, &mut io::sink());
     let kind = whole.header().and_then(|header| header.comment());
-    let Some(kind) = kind.filter(|kind| kind.starts_with(b"hatari ")) else {
+    let parts = kind
+        .filter(|kind| kind.starts_with(b"hatari "))
+        .and_then(|kind| Some(kind.split_at(kind.iter().position(|b| *b == b'\n')?)));
+    let Some((kind, tos)) = parts else {
         return Err("it is not a state that save_state wrote".into());
     };
     read.map_err(|why| format!("it is damaged: {why}"))?;
-    Ok(String::from_utf8_lossy(kind).into())
+    let tos = PathBuf::from(OsStr::from_bytes(&tos[1..]));
+    Ok((String::from_utf8_lossy(kind).into(), tos))
 }
 
 /// The absolute path of a file that is there and can be read.

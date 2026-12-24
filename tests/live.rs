@@ -287,3 +287,38 @@ fn a_loaded_state_is_the_saved_one_and_goes_on_alike() {
         assert_eq!(server.call("stop", json!({})).unwrap()["ended"], "quit");
     }
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_refused_save_or_load_costs_nothing() {
+    let held = tempfile::tempdir().unwrap();
+    let path = |name: &str| held.path().join(name);
+    std::fs::copy(tos(), path("a.img")).unwrap();
+    let mut server = started(json!({"tos": path("a.img"), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    for _ in 0..2 {
+        let nowhere = json!({"file": path("nowhere/a.sav")});
+        let refused = server.call("save_state", nowhere).unwrap_err();
+        assert!(refused.contains("not written"), "{refused}");
+    }
+    let file = json!({"file": path("a.sav")});
+    server.call("save_state", file.clone()).unwrap();
+    server.call("stop", json!({})).unwrap();
+
+    // Hatari opens the ROM image again where it was, and does not live without it.
+    std::fs::rename(path("a.img"), path("b.img")).unwrap();
+    let mut server = started(json!({"tos": path("b.img"), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    let refused = server.call("load_state", file.clone()).unwrap_err();
+    assert!(refused.contains("a.img: No such file"), "{refused}");
+    server.call("registers", json!({})).unwrap();
+    std::fs::write(path("a.img"), "another").unwrap();
+    let refused = server.call("load_state", file.clone()).unwrap_err();
+    assert!(
+        refused.contains("a.img is no longer the ROM image"),
+        "{refused}"
+    );
+    std::fs::copy(path("b.img"), path("a.img")).unwrap();
+    server.call("load_state", file).unwrap();
+    server.call("registers", json!({})).unwrap();
+}

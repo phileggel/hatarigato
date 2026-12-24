@@ -316,7 +316,7 @@ impl Hatarigato {
 
     /// Bring the frozen machine back to a state that `save_state` wrote, in this session or
     /// an earlier one. The machine, its memory size, its ROM image and Hatari's version must be
-    /// the same. It stays frozen. What it does next is the same after each load, except while
+    /// the same, and the ROM image still where it was. It stays frozen. What it does next is the same after each load, except while
     /// it uses the floppy drive, whose timing Hatari varies.
     #[tool]
     async fn load_state(
