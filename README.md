@@ -3,7 +3,8 @@
 An MCP server that keeps one [Hatari](https://www.hatari-emu.org/) session open, so an
 agent can ask an Atari ST many questions for the price of one boot.
 
-**Nothing is built yet.** This file states the scope.
+**There is no server yet.** What exists is the driver it will stand on: `hatarigato/hatari.py`
+launches and controls Hatari, and `hatarigato/screen.py` converts its video memory.
 
 ## What it is for
 
@@ -34,6 +35,17 @@ stops there.
 Its way of freezing the CPU with a breakpoint, and of confirming each debugger command by
 a marker of its own, is worth following; code taken from it carries its licence notice.
 
+## Running it
+
+Python 3 with no dependency, and Hatari 2.3 or later on the `PATH`, or named by `$HATARI`.
+
+    python3 -m unittest discover -s tests -t .
+    TOS=/path/to/etos192us.img xvfb-run -a python3 -m unittest tests.test_live
+
+The second one boots a real Hatari, and needs a ROM image:
+[EmuTOS](https://emutos.sourceforge.io/) is free.
+
 ## Licence
 
-[MIT](LICENSE).
+[MIT](LICENSE). Hatari is a separate program under the GPL, version 2 or later. It is
+neither included nor linked here: this project starts it and talks to it.

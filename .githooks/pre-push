@@ -1,0 +1,11 @@
+#!/bin/sh
+# The gate before a push: the commit is what is on disk, the tests, the linter.
+unset $(git rev-parse --local-env-vars)
+cd "$(dirname "$0")/.." || exit 1
+if [ -n "$(git status --porcelain)" ]; then
+    echo "RED: the working tree is not the commit being pushed"
+    git status --short
+    exit 1
+fi
+python3 -m unittest discover -s tests -t . || exit 1
+ruff check . || exit 1

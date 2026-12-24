@@ -1,0 +1,43 @@
+# CLAUDE.md
+
+An MCP server that keeps one Hatari (Atari ST) session open for an agent. What it does and
+its first version are in `README.md`. This file is how the work is done.
+
+## Rules
+
+1. **It knows Hatari and the ST, and no game**: no title, no address inside one, no path
+   of a project that uses it.
+2. **This repository is public.** No ROM, disk image, memory dump or capture of a
+   commercial program goes in it, nor the name or content of a private project. EmuTOS is
+   what the live test runs on, and it is not committed either.
+3. **Hatari is GPL and this is MIT.** Hatari is run as a separate program. None of its
+   source is copied here. Code taken from an MIT project keeps its notice.
+4. **A wrong answer must not read like a clean one.** What cannot be established is
+   refused, with the reason: a timeout, a dead emulator, a short read, a resolution that
+   cannot be converted.
+5. **The machine's state is always known**: running, frozen or gone. A tool that needs one
+   of them refuses in the others.
+6. **A test that cannot fail is not a test.** A new check is seen red once.
+
+## Work
+
+- Straight to `main`, one commit per change, in the least code that does it. No option
+  without a use.
+- The gate is the pre-push hook: tests and `ruff`. Once per clone:
+  `git config core.hooksPath .githooks`.
+- A change to the driver or to a tool is also run on a real Hatari:
+  `TOS=<image> xvfb-run -a python3 -m unittest tests.test_live`.
+- A change to code gets one pass of `python-reviewer` before it is pushed. Each finding is
+  fixed, or declined by the owner.
+- Commit subject only: `scope: What it does (#n)`. Scopes: `driver`, `server`, `test`,
+  `docs`, `flow`.
+- Never force-push, rewrite published history, tag or publish a version without the
+  owner's word.
+
+## Backlog
+
+GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready** may be
+taken from the top, then **In progress** and **Done**. An issue ends with its *Done when*.
+Issues are public, whatever the board is. `/next-issue` takes one from Ready to closed.
+
+Every file says what is, and never how it came to be; `git log` holds that.
