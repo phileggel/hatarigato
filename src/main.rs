@@ -231,6 +231,28 @@ struct Sounds {
     state: State,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CodeRequest {
+    /// Path of the new file.
+    file: PathBuf,
+    /// The first address of the memory to look at, in hexadecimal, such as 0x70000.
+    address: String,
+    /// How many bytes of it.
+    length: usize,
+    /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
+    /// modes, and Hatari takes that time.
+    frames: u16,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Code {
+    file: PathBuf,
+    /// How many ranges the file holds.
+    ranges: usize,
+    state: State,
+}
+
 /// The longest move of the mouse, in pixels: two seconds of it.
 const FAR: i32 = 3200;
 
@@ -459,6 +481,32 @@ async fn capture_sound(
     Ok(sounds.lines().count())
 }
 
+/// Gives how many ranges the file holds.
+async fn capture_code(
+    hatari: &mut Hatari,
+    file: &Path,
+    address: u32,
+    length: usize,
+    frames: u16,
+    context: &RequestContext<RoleServer>,
+) -> Result<usize, String> {
+    if frames == 0 {
+        return Err("frames: 0 leaves the machine no time to run".into());
+    }
+    hatari.holds(address, length, false)?;
+    writable(file)?;
+    let part = address..address + length as u32;
+    let ran = tokio::select! {
+        done = hatari.capture_code(part, frames) => done?,
+        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+    };
+    let lines = ran
+        .iter()
+        .map(|one| format!("0x{:08x} 0x{:08x}\n", one.start, one.end));
+    keep(file, lines.collect::<String>().as_bytes())?;
+    Ok(ran.len())
+}
+
 /// An error can be the end of Hatari: no session is left for the next call.
 fn over<T>(session: &mut Option<Hatari>, done: Result<T, String>) -> Result<T, String> {
     if done.is_err() && session.as_mut().is_some_and(Hatari::ended) {
@@ -629,6 +677,33 @@ impl Hatarigato {
         }))
     }
 
+    /// Run the frozen machine to its next frame, then for so many whole ones, and keep in a new
+    /// file which code ran in a part of its memory: what is not there did not run in that time.
+    /// Not on a TT or a Falcon.
+    /// A line is a range that was executed whole, by address: its start, and the first address
+    /// after its end, such as `0x00070000 0x0007000a`. An instruction is as long as it is once
+    /// the machine is frozen: code that was written over since can be told a few bytes longer or
+    /// shorter. A file that is already there is refused. Leaves the machine frozen, also when
+    /// cancelled, and then keeps nothing.
+    #[tool]
+    async fn capture_code(
+        &self,
+        Parameters(request): Parameters<CodeRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Code>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let address = address(&request.address)?;
+        let (file, length, frames) = (&request.file, request.length, request.frames);
+        let hatari = session.as_mut().unwrap();
+        let done = capture_code(hatari, file, address, length, frames, &context).await;
+        Ok(Json(Code {
+            ranges: over(&mut session, done)?,
+            file: request.file,
+            state: State::Frozen,
+        }))
+    }
+
     /// Move the mouse of the running machine by so many pixels, smoothly, and check that the
     /// machine was told of all of it. Each program makes its own position of it: to go to a
     /// position, use `point_mouse`. The session needs its window.
@@ -727,8 +802,9 @@ impl Hatarigato {
     /// `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
     /// action)`, `insert_floppy(file)`, `save_state(file)`, `load_state(file)`, `capture(file)`,
     /// `capture_frames(folder, frames)`, which returns the list of the pictures, each with
-    /// `file`, `first` and `frames`, and `capture_sound(file, frames)`, which returns how many
-    /// writes it kept. A script reaches no other file.
+    /// `file`, `first` and `frames`, `capture_sound(file, frames)`, which returns how many writes
+    /// it kept, and `capture_code(file, address, length, frames)`, which returns how many ranges.
+    /// A script reaches no other file.
     ///
     /// The keys and the mouse reach the running machine at a moment that the clock of this
     /// computer sets: a script that uses them may not give the same result each time, even from

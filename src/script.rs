@@ -26,8 +26,8 @@ use tokio::process::Command;
 
 use crate::hatari::Hatari;
 use crate::{
-    Action, Button, bytes, capture_frames, capture_sound, expect, hex, insert_floppy, mouse_button,
-    move_mouse, over, press_key, run_until, up,
+    Action, Button, bytes, capture_code, capture_frames, capture_sound, expect, hex, insert_floppy,
+    mouse_button, move_mouse, over, press_key, run_until, up,
 };
 
 /// The argument that makes this program the process of a script.
@@ -69,6 +69,7 @@ enum Said {
     Capture(String),
     CaptureFrames(String, u16),
     CaptureSound(String, u16),
+    CaptureCode(String, u32, usize, u16),
     Returned(Value),
     Failed(String),
 }
@@ -191,6 +192,7 @@ async fn call_on(
             | Said::Capture(_)
             | Said::CaptureFrames(..)
             | Said::CaptureSound(..)
+            | Said::CaptureCode(..)
     ) {
         used.files += 1;
         if used.files > FILES {
@@ -202,7 +204,9 @@ async fn call_on(
     let most = match &call {
         Said::RunUntil(_, most) => u64::from(*most),
         // They first go to the next frame.
-        Said::CaptureFrames(_, most) | Said::CaptureSound(_, most) => u64::from(*most) + 1,
+        Said::CaptureFrames(_, most)
+        | Said::CaptureSound(_, most)
+        | Said::CaptureCode(.., most) => u64::from(*most) + 1,
         _ => 0,
     };
     if used.frames + most > FRAMES {
@@ -248,6 +252,10 @@ async fn call_on(
             }
             Said::CaptureSound(file, frames) => {
                 json!(capture_sound(hatari, Path::new(&file), frames, context).await?)
+            }
+            Said::CaptureCode(file, address, length, frames) => {
+                let file = Path::new(&file);
+                json!(capture_code(hatari, file, address, length, frames, context).await?)
             }
             Said::Returned(_) | Said::Failed(_) => unreachable!("they end the script"),
         };
@@ -483,6 +491,13 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
     give(&lua, "capture_sound", |_, (file, frames)| {
         Ok(ask(Said::CaptureSound(file, frames))?.as_u64())
     })?;
+    give(
+        &lua,
+        "capture_code",
+        |_, (file, address, length, frames)| {
+            Ok(ask(Said::CaptureCode(file, address, length, frames))?.as_u64())
+        },
+    )?;
 
     lua.set_memory_limit(MEMORY)?;
     let watched = HookTriggers::new()
