@@ -53,8 +53,9 @@ time, and running to be given a key or the mouse.
 | Tool | What it does |
 |---|---|
 | `capture_code` | keep which code ran in a part of the memory, and so which did not (not on a TT or a Falcon) |
-| `load_symbols` | load the names of a program's routines, for `run_until` and `capture_calls` |
+| `load_symbols` | load the names of a program's routines, for `run_until`, `capture_calls` and `capture_changes` |
 | `capture_calls` | keep each start of a named routine, frame by frame |
+| `capture_changes` | keep each change of a value in memory: the frame, the instruction, the value before and after |
 | `capture_sound` | keep each write to the sound chip, frame by frame |
 | `capture_frames` | keep each picture that the screen shows, and how long it lasts (low resolution, ST and Mega ST) |
 

@@ -90,6 +90,7 @@ debugger() {{
             r) registers ;;
             info) mfp ;;
             trace) echo "$what" >> "$0.traced" ;;
+            history) echo "$what" >> "$0.history" ;;
             profile) echo "$what" >> "$0.profiled"; profile $what ;;
             symbols) echo "$what" >> "$0.symbols"; symbols $what ;;
             statesave) statesave "$what" ;;
@@ -1498,7 +1499,7 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
     assert_eq!(
         there,
         json!({"returned": [
-        "_G", "_VERSION", "assert", "capture", "capture_calls", "capture_code", "capture_frames",
+        "_G", "_VERSION", "assert", "capture", "capture_calls", "capture_changes", "capture_code", "capture_frames",
         "capture_sound", "error", "fast_forward", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
@@ -2457,6 +2458,125 @@ fn a_cancelled_capture_of_calls_keeps_nothing_and_leaves_no_trace() {
     assert!(!fs::exists(hatari.path("a")).unwrap());
     let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
     assert_eq!(traced, "cpu_symbols\nnone\n");
+}
+
+fn ask_changes(hatari: &False, file: &str, address: &str, size: u32, frames: u32) -> Value {
+    json!({"file": hatari.path(file), "address": address, "size": size, "frames": frames})
+}
+
+#[test]
+fn each_change_of_a_value_is_kept_with_its_instruction() {
+    // The value goes 0, 1, 2 in the first frame, and stays there. Hatari can tell of the last
+    // change once it has told that the machine stops.
+    let changes = r#"
+hit() {
+    [ -z "$ran" ] || { ran=$((ran + 1)); }
+    if [ "${ran:=1}" = 2 ]; then
+        printf '  $70000 = $1\n00000010 5279 0007 0000 addq.w #$01,$00070000.l [0001]\n'
+        echo '1. CPU breakpoint condition(s) matched 1 times.'
+        printf '  $70000 = $2\nplay:\n00000020 5279 0007 0000 addq.w #$01,$00070000.l [0002]\n'
+        printf '\0\2' | dd of=mem bs=1 seek=$((0x70000)) conv=notrunc 2>&1
+    else
+        echo '1. CPU breakpoint condition(s) matched 1 times.'
+    fi
+}
+breakpoint() {
+    case $1 in
+        all*) armed=0 ;;
+        *:quiet*) echo "$1" >> "$0.broken"; echo "-> Track value changes, show value(s) when matched." ;;
+        *) armed=$((armed + 1)); echo "CPU condition breakpoint $armed with 1 condition(s) added:" ;;
+    esac
+}"#;
+    let hatari = False::with(SOUND, changes, "exit 0");
+    let mut server = frozen(&hatari);
+    for (request, why) in [
+        (
+            ask_changes(&hatari, "a", "0x70000", 3, 2),
+            "1, 2 or 4 bytes",
+        ),
+        (
+            ask_changes(&hatari, "a", "0x70001", 2, 2),
+            "0x00070001 is odd",
+        ),
+        (
+            ask_changes(&hatari, "a", "0xfc0000", 2, 2),
+            "not all in RAM",
+        ),
+        (ask_changes(&hatari, "a", "0x70000", 2, 0), "frames: 0"),
+        (
+            ask_changes(&hatari, "disk.st", "0x70000", 2, 2),
+            "already there",
+        ),
+    ] {
+        let refused = server.call("capture_changes", request).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert!(!fs::exists(hatari.path("hatari.history")).unwrap());
+    load(&mut server, &hatari, "20 A play").unwrap();
+    let request = ask_changes(&hatari, "a", "0x70000", 2, 2);
+    assert_eq!(
+        server.call("capture_changes", request).unwrap(),
+        json!({"file": hatari.path("a"), "changes": 2, "state": "frozen"})
+    );
+    assert_eq!(
+        fs::read_to_string(hatari.path("a")).unwrap(),
+        "1 0x00000010 0x0000 0x0001\n1 0x00000020 0x0001 0x0002 play\n"
+    );
+    let asked = fs::read_to_string(hatari.path("hatari.broken")).unwrap();
+    let teller = "( $70000 ).w ! ( $70000 ).w :trace :quiet :noinit :file changed\n";
+    assert_eq!(asked.matches(teller).count(), 2, "{asked}");
+    let history = fs::read_to_string(hatari.path("hatari.history")).unwrap();
+    assert_eq!(history, "cpu\noff\n");
+}
+
+#[test]
+fn changes_that_are_not_whole_are_refused() {
+    let line = "00000010 5279 0007 0000 addq.w";
+    for (told, why) in [
+        (r"  $70000 = $1\n".to_string(), "in frame 1 cannot be read"),
+        (
+            r"  $70000 = $1\n1\n2\n".to_string() + line,
+            "in frame 1 cannot be read",
+        ),
+        // The memory holds 0.
+        (r"  $70000 = $1\n".to_string() + line, "is 0x0, and not 0x1"),
+    ] {
+        let hit = format!(
+            "hit() {{ [ -z \"$ran\" ] || printf '{told}\\n'; ran=1; \
+             echo '1. CPU breakpoint condition(s) matched 1 times.'; }}"
+        );
+        let hatari = False::with(SOUND, &hit, "exit 0");
+        let mut server = frozen(&hatari);
+        let request = ask_changes(&hatari, "a", "0x70000", 2, 2);
+        let refused = server.call("capture_changes", request).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!fs::exists(hatari.path("a")).unwrap());
+        let history = fs::read_to_string(hatari.path("hatari.history")).unwrap();
+        assert_eq!(history, "cpu\noff\n");
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_cancelled_capture_of_changes_keeps_nothing_and_leaves_no_history() {
+    let once = "hit() { [ -z \"$ran\" ] || return 1; ran=1; \
+                echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    let request = ask_changes(&hatari, "a", "0x70000", 2, 5);
+    let call = json!({"name": "capture_changes", "arguments": request});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    assert!(!fs::exists(hatari.path("a")).unwrap());
+    let history = fs::read_to_string(hatari.path("hatari.history")).unwrap();
+    assert_eq!(history, "cpu\noff\n");
 }
 
 #[test]

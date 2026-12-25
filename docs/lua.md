@@ -46,6 +46,7 @@ A function that returns nothing gives no value here. An address is a number, suc
 | `capture_code(file, address, length, frames)` | how many ranges were kept |
 | `load_symbols(file, text, data, bss)`, where the last three can be left out | how many names were loaded |
 | `capture_calls(file, frames)` | how many starts were kept |
+| `capture_changes(file, address, size, frames)`, with a size of 1, 2 or 4 bytes | how many changes were kept |
 
 Each needs the machine frozen or running, as its tool does. `freeze()` is refused on a frozen
 machine and `resume()` on a running one, and a script cannot ask which it is: say in a
