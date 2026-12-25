@@ -265,8 +265,6 @@ pub struct Hatari {
     pub held: u8,
     pub frozen: bool,
     marker: u32,
-    /// Whether it runs as fast as the computer allows.
-    fast: bool,
     /// The names of the routines, by address.
     symbols: BTreeMap<u32, String>,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -376,7 +374,6 @@ impl Hatari {
             held: 0,
             frozen: false,
             marker: 0,
-            fast: false,
             symbols: BTreeMap::new(),
             ram: 0..u64::from(settings.memory_kib) * 1024,
             rom,
@@ -501,14 +498,10 @@ impl Hatari {
     /// Have the frozen machine run as fast as the computer allows, or at its own speed. Hatari
     /// then only leaves out its wait between two frames: the machine is the same.
     async fn go_fast(&mut self, fast: bool) -> Result<(), String> {
-        if self.fast != fast {
-            // One that is cancelled can have been taken.
-            self.fast = true;
-            let how = if fast { "yes" } else { "no" };
-            self.ask(&format!("setopt --fast-forward {how}")).await?;
-            self.fast = fast;
-        }
-        Ok(())
+        // Told each time: it can be changed by hand, from the window.
+        let how = if fast { "yes" } else { "no" };
+        let command = format!("setopt --fast-forward {how}");
+        self.ask(&command).await.map(drop)
     }
 
     /// Let the frozen machine run until a condition is met, or for so many frames, and say
@@ -2168,7 +2161,7 @@ mod tests {
         assert!(hatari.ask("b").await.unwrap().contains(none));
 
         // Dropped on its way, as a cancelled call is.
-        let run = hatari.run_until("pc = 1", 500);
+        let run = hatari.run_until("pc = 1", 60000);
         timeout(Duration::from_millis(300), run).await.unwrap_err();
         assert!(!hatari.frozen);
         hatari.halt().await.unwrap();
@@ -2198,6 +2191,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS"]
     async fn a_run_at_full_speed_is_the_same_and_takes_less_time() {
+        async fn slowly(hatari: &mut Hatari, frames: u64) {
+            let last = hatari.frame().await.unwrap() + frames - 1;
+            hatari.ask("setopt --fast-forward no").await.unwrap();
+            hatari.ask(&format!("b VBL > {last} :once")).await.unwrap();
+            let from = hatari.output.end();
+            assert!(hatari.write("c").await);
+            assert!(hatari.written(from, &[MATCHED]).await.is_ok());
+        }
         let mut hatari = started().await;
         // Each frame shows another colour.
         let program = "$21 $fc $00 $07 $00 $30 $00 $70 $46 $fc $23 $00 $60 $fe";
@@ -2215,16 +2216,25 @@ mod tests {
         let mut seen = Vec::new();
         for at_its_own in [true, false] {
             hatari.load_state(&state).await.unwrap();
-            // Taken to be fast already, it is not told to be.
-            hatari.fast = at_its_own;
             let begun = std::time::Instant::now();
-            hatari.run_until("pc = 1", 500).await.unwrap();
+            if at_its_own {
+                slowly(&mut hatari, 500).await;
+            } else {
+                hatari.run_until("pc = 1", 500).await.unwrap();
+            }
             let took = begun.elapsed();
-            let pictures = hatari.capture_frames(20).await.unwrap();
-            let pictures: Vec<_> = pictures
-                .into_iter()
-                .map(|one| (one.png, one.first, one.frames))
-                .collect();
+            let mut pictures = Vec::new();
+            if at_its_own {
+                slowly(&mut hatari, 1).await;
+                for _ in 0..20 {
+                    let base = hatari.base().await.unwrap();
+                    slowly(&mut hatari, 1).await;
+                    pictures.push(hatari.shown(base).await.unwrap());
+                }
+            } else {
+                let kept = hatari.capture_frames(20).await.unwrap();
+                pictures.extend(kept.into_iter().map(|one| one.png));
+            }
             assert_eq!(pictures.len(), 20);
             let ram = hatari.read_memory(0, 1 << 20).await.unwrap();
             let registers = serde_json::to_string(&hatari.registers().await.unwrap()).unwrap();

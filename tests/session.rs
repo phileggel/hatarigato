@@ -2406,9 +2406,12 @@ fn a_run_goes_at_full_speed_and_a_resumed_machine_at_its_own() {
     let run = json!({"condition": "pc = 0", "frames": 5});
     server.call("run_until", run.clone()).unwrap();
     server.call("run_until", run.clone()).unwrap();
-    assert_eq!(speed(), "--fast-forward yes\n");
+    // Told each time: it can be changed by hand, from the window.
+    let told = "--fast-forward yes\n".repeat(2);
+    assert_eq!(speed(), told);
     server.call("resume", json!({})).unwrap();
-    assert_eq!(speed(), "--fast-forward yes\n--fast-forward no\n");
+    let told = told + "--fast-forward no\n";
+    assert_eq!(speed(), told);
 
     // One that is cancelled leaves nothing of it to the machine that is resumed.
     server.call("freeze", json!({})).unwrap();
@@ -2419,6 +2422,5 @@ fn a_run_goes_at_full_speed_and_a_resumed_machine_at_its_own() {
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
     }));
     server.call("resume", json!({})).unwrap();
-    let both = "--fast-forward yes\n--fast-forward no\n";
-    assert_eq!(speed(), both.repeat(2));
+    assert_eq!(speed(), told + "--fast-forward yes\n--fast-forward no\n");
 }
