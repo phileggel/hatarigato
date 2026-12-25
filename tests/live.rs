@@ -238,14 +238,16 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
     }
     assert_eq!([frames[0] + 50, frames[1] + 50], [frames[1], frames[2]]);
 
-    // Longer than Hatari may take to answer, however fast this computer is.
-    let longer = [10_000, 30_000, 65_000].into_iter().any(|frames| {
+    // Longer than the 10 seconds that Hatari may take to answer, however fast this computer is.
+    let mut run = |frames: u32| {
         let begun = Instant::now();
         let never = json!({"condition": "pc = 1", "frames": frames});
         assert_eq!(server.call("run_until", never).unwrap()["met"], false);
-        begun.elapsed() > Duration::from_secs(11)
-    });
-    assert!(longer, "no run was longer than an answer");
+        begun.elapsed().as_secs_f64()
+    };
+    let a_second = 3000.0 / run(3000);
+    let took = run((17.0 * a_second).min(65535.0) as u32);
+    assert!(took > 10.5, "{took} seconds, at {a_second} frames a second");
 
     for (condition, said) in [
         ("nonsense = 1", "invalid variable/register/symbol name"),

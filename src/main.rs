@@ -115,6 +115,20 @@ struct Written {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct SpeedRequest {
+    /// Whether it runs as fast as this computer allows.
+    on: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Speed {
+    /// Whether it does, once it runs.
+    fast_forward: bool,
+    state: State,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RunRequest {
     /// A breakpoint condition of Hatari's debugger, such as `pc = $fc0030`,
     /// `( $4ba ).l > 1000 && d0 = 1`, or `( $4ba ).l ! ( $4ba ).l` for a value that changes.
@@ -644,7 +658,7 @@ impl Hatarigato {
         }))
     }
 
-    /// Let the frozen machine run again, at its own speed.
+    /// Let the frozen machine run again, at its own speed or at the one of `fast_forward`.
     #[tool]
     async fn resume(&self) -> Result<Json<Now>, String> {
         let mut session = self.session.lock().await;
@@ -653,6 +667,31 @@ impl Hatarigato {
         over(&mut session, done)?;
         Ok(Json(Now {
             state: State::Running,
+        }))
+    }
+
+    /// Have the machine run as fast as this computer allows, some ten times faster, such as while
+    /// it loads from a floppy, or at its own speed again. It holds until the next call, or the end
+    /// of the session. A frozen machine does so once it is resumed. A key and a click are held at
+    /// its own speed all the same. `run_until` and the
+    /// captures always run it fast.
+    #[tool]
+    async fn fast_forward(
+        &self,
+        Parameters(request): Parameters<SpeedRequest>,
+    ) -> Result<Json<Speed>, String> {
+        let mut session = self.session.lock().await;
+        up(&mut session).await?;
+        let done = session.as_mut().unwrap().fast_forward(request.on).await;
+        over(&mut session, done)?;
+        let frozen = session.as_ref().unwrap().frozen;
+        Ok(Json(Speed {
+            fast_forward: request.on,
+            state: if frozen {
+                State::Frozen
+            } else {
+                State::Running
+            },
         }))
     }
 
@@ -912,13 +951,14 @@ impl Hatarigato {
     ///
     /// It has these too, which take what the tools take, in this order: `press_key(scancode)`,
     /// `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
-    /// action)`, `insert_floppy(file)`, `save_state(file)`, `load_state(file)`, `capture(file)`,
-    /// `capture_frames(folder, frames)`, which returns the list of the pictures, each with
-    /// `file`, `first` and `frames`, `capture_sound(file, frames)`, which returns how many writes
-    /// it kept, `capture_code(file, address, length, frames)`, which returns how many ranges,
-    /// `load_symbols(file, text, data, bss)`, the last three being integers that can be left out,
-    /// which returns how many symbols, and `capture_calls(file, frames)`, which returns how many
-    /// starts. A script reaches no other file.
+    /// action)`, `fast_forward(on)`, `insert_floppy(file)`, `save_state(file)`,
+    /// `load_state(file)`, `capture(file)`, `capture_frames(folder, frames)`, which returns the
+    /// list of the pictures, each with `file`, `first` and `frames`, `capture_sound(file,
+    /// frames)`, which returns how many writes it kept, `capture_code(file, address, length,
+    /// frames)`, which returns how many ranges, `load_symbols(file, text, data, bss)`, the last
+    /// three being integers that can be left out, which returns how many symbols, and
+    /// `capture_calls(file, frames)`, which returns how many starts. A script reaches no other
+    /// file.
     ///
     /// The keys and the mouse reach the running machine at a moment that the clock of this
     /// computer sets: a script that uses them may not give the same result each time, even from
@@ -928,7 +968,7 @@ impl Hatarigato {
     /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too
     /// long, too much memory, more than 10000 calls, 1000 of them for the keys and the mouse and
     /// 100 that write a file, or more than 65535 frames is stopped. What it did to the machine
-    /// stays, and so do its files. Cancelled, it releases the buttons it left down. It returns at
+    /// stays, and so do its files. Cancelled, it releases the buttons it left down and gives back the speed there was. It returns at
     /// most 1 MiB, and no table or function where a text is needed.
     #[tool]
     async fn script(

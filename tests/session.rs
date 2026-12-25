@@ -117,6 +117,7 @@ while read -r _ word value <&3; do
     [ "$value" = VBL ] && {{ frame=$((${{frame:-100}} + 1)); value=$frame; }}
     [ "$word" = e ] && value "$value"
     [ "$word" = b ] && {{ printf '1. CPU breakpoint condition(s) matched 1 times.\n\t%s\n' "$value"; debugger; }}
+    [ "$word" = setopt ] && echo "$value" >> "$0.speed"
     case $word in keydown | keyup) event "$word" "$value" ;; quit) quit ;; esac
 done
 "#
@@ -1405,7 +1406,7 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
         there,
         json!({"returned": [
         "_G", "_VERSION", "assert", "capture", "capture_calls", "capture_code", "capture_frames",
-        "capture_sound", "error", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
+        "capture_sound", "error", "fast_forward", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
         "string", "table", "tonumber", "tostring", "type", "write_memory"]})
@@ -2423,4 +2424,113 @@ fn a_run_goes_at_full_speed_and_a_resumed_machine_at_its_own() {
     }));
     server.call("resume", json!({})).unwrap();
     assert_eq!(speed(), told + "--fast-forward yes\n--fast-forward no\n");
+}
+
+#[test]
+fn a_machine_keeps_the_speed_it_was_told() {
+    let hatari = False::with(SOUND, "", "exit 0");
+    let mut server = hatari.server();
+    let on = json!({"on": true});
+    server.call("fast_forward", on.clone()).unwrap_err();
+    server.call("start", hatari.request()).unwrap();
+    let speed = || {
+        let told = fs::read_to_string(hatari.path("hatari.speed")).unwrap_or_default();
+        let _ = fs::remove_file(hatari.path("hatari.speed"));
+        told.replace("--fast-forward ", "")
+    };
+    assert_eq!(
+        server.call("fast_forward", on.clone()).unwrap(),
+        json!({"fast_forward": true, "state": "running"})
+    );
+    assert_eq!(speed(), "yes\n");
+
+    // What freezes it for an instant, or for a run, leaves it that speed.
+    let floppy = json!({"file": hatari.path("disk.st")});
+    server.call("insert_floppy", floppy).unwrap();
+    // The first is of the other Hatari that tries the floppy.
+    assert_eq!(speed(), "yes\nyes\n");
+    server.call("freeze", json!({})).unwrap();
+    server.call("resume", json!({})).unwrap();
+    assert_eq!(speed(), "yes\n");
+
+    // Frozen, it has it once it runs, from a script too.
+    server.call("freeze", json!({})).unwrap();
+    assert_eq!(
+        server.call("fast_forward", json!({"on": false})).unwrap(),
+        json!({"fast_forward": false, "state": "frozen"})
+    );
+    server.call("resume", json!({})).unwrap();
+    assert_eq!(speed(), "no\n");
+    let script = json!({"script": "fast_forward(true) freeze() fast_forward(false) resume()"});
+    server.call("script", script).unwrap();
+    assert_eq!(speed(), "yes\nno\n");
+}
+
+#[test]
+fn a_key_is_held_at_the_machines_own_speed() {
+    let heard = "event() { echo \"$1\" >> \"$0.speed\"; }";
+    let hatari = False::with(SOUND, heard, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    server.call("fast_forward", json!({"on": true})).unwrap();
+    let key = json!({"scancode": "0x39"});
+    server.call("press_key", key).unwrap();
+    let told = fs::read_to_string(hatari.path("hatari.speed")).unwrap();
+    assert_eq!(
+        told.replace("--fast-forward ", ""),
+        "yes\nno\nkeydown\nkeyup\nyes\n"
+    );
+}
+
+#[test]
+fn the_speed_is_what_was_told_last_after_a_debugger_opened_by_hand() {
+    // Once the file is there, the debugger opens behind the server's back, after an answer by
+    // the fifo.
+    let by_hand = "value() { printf '= %%1 (bin), #%d (dec), $%x (hex)\\n' \"$1\" \"$1\"; \
+                   [ \"$value\" != \"$1\" ] || [ ! -e \"$0.open\" ] || { rm \"$0.open\"; debugger; }; }";
+    let hatari = False::with(SOUND, by_hand, "exit 0");
+    let mut server = frozen(&hatari);
+    fs::write(hatari.path("hatari.open"), "").unwrap();
+    server.call("resume", json!({})).unwrap();
+    let on = |on: bool| json!({"on": on});
+    let refused = server.call("fast_forward", on(true)).unwrap_err();
+    assert!(refused.starts_with("the debugger was opened by hand"));
+    server.call("fast_forward", on(false)).unwrap();
+    server.call("resume", json!({})).unwrap();
+    let told = fs::read_to_string(hatari.path("hatari.speed")).unwrap();
+    assert!(told.ends_with("yes\n--fast-forward no\n"), "{told}");
+}
+
+#[test]
+fn a_cancelled_script_leaves_the_speed_there_was() {
+    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let text = "fast_forward(true) freeze() run_until('pc = 0', 9)";
+    let call = json!({"name": "script", "arguments": {"script": text}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    server.call("resume", json!({})).unwrap();
+    let told = fs::read_to_string(hatari.path("hatari.speed")).unwrap();
+    assert!(told.ends_with("yes\n--fast-forward no\n"), "{told}");
+}
+
+#[test]
+fn a_script_gives_a_speed_as_true_or_false_only() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    for (given, kind) in [
+        ("0", "integer"),
+        ("'off'", "string"),
+        ("", "nil"),
+        ("of", "nil"),
+    ] {
+        let script = json!({"script": format!("fast_forward({given})")});
+        let refused = server.call("script", script).unwrap_err();
+        let why = format!("fast_forward takes true or false, and this is of type {kind}");
+        assert!(refused.contains(&why), "{refused}");
+    }
 }
