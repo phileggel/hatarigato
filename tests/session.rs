@@ -2657,3 +2657,38 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     assert_eq!(refused, why);
     assert_eq!(hatari.sessions(), 0);
 }
+
+#[test]
+fn the_machine_runs_for_so_many_frames_with_no_condition() {
+    let limit = "hit() { echo '2. CPU breakpoint condition(s) matched 1 times.'; }
+        breakpoint() { echo \"$1\" >> \"$0.breaks\"; armed=1; echo 'CPU condition breakpoint 1 with 1 condition(s) added:'; }";
+    let hatari = False::with(SOUND, limit, "exit 0");
+    let mut server = frozen(&hatari);
+    assert_eq!(
+        server.call("run_until", json!({"frames": 80})).unwrap(),
+        json!({"state": "frozen", "met": false})
+    );
+    // The bound is that of 80 frames, and the condition one that is never met.
+    let breaks = || fs::read_to_string(hatari.path("hatari.breaks")).unwrap();
+    let told = "all\npc = 1 :once\nVBL > 179 :once\nVBL < 100 :once\nall\n";
+    assert_eq!(breaks(), told);
+    let script = json!({"script": "return run_until(80)"});
+    let done = server.call("script", script).unwrap();
+    assert_eq!(done, json!({"returned": false}));
+    assert_eq!(breaks(), told.repeat(2));
+
+    // A condition that a script lost is not one left out.
+    for lost in [
+        "run_until(nil, 80)",
+        "run_until(codnition, 80)",
+        "run_until()",
+    ] {
+        let refused = server.call("script", json!({"script": lost})).unwrap_err();
+        assert!(refused.contains("run_until takes"), "{refused}");
+    }
+    let null = json!({"condition": null, "frames": 80});
+    let refused = server.call("run_until", null).unwrap_err();
+    assert!(refused.contains("invalid type: null"), "{refused}");
+    server.call("run_until", json!({"frames": 0})).unwrap_err();
+    assert_eq!(breaks(), told.repeat(2));
+}
