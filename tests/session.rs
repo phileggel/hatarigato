@@ -2240,6 +2240,11 @@ fn a_file_of_symbols_that_would_not_be_whole_is_refused() {
         ("10 T two words", "line 1: an address, a type and a name"),
         ("$10 T a", "\"$10\" is no hexadecimal address"),
         ("10 X a", "\"X\" is no type"),
+        // Hatari would cut each of them there, and say that it is loaded.
+        ("10 T a$1", "\"a$1\" holds one of $ ? @ ;"),
+        ("10 T a?1", "\"a?1\" holds one of $ ? @ ;"),
+        ("10 T a@1", "\"a@1\" holds one of $ ? @ ;"),
+        ("10 T a;1", "\"a;1\" holds one of $ ? @ ;"),
         ("10 T a\n20 T a", "line 2: \"a\" is there twice"),
         ("10 T a\n10 T b", "line 2: \"b\" has the address of \"a\""),
         (&long, "a name has 128 ASCII characters at most"),
@@ -2348,4 +2353,40 @@ fn a_cancelled_capture_of_calls_keeps_nothing_and_leaves_no_trace() {
     assert!(!fs::exists(hatari.path("a")).unwrap());
     let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
     assert_eq!(traced, "cpu_symbols\nnone\n");
+}
+
+#[test]
+fn code_that_ran_is_kept_without_the_symbols_which_are_there_again_after() {
+    // With names, Hatari's profiler also follows each call, for as long as it runs.
+    let order = "profile() { echo \"profile $1\" >> \"$0.symbols\"; \
+                 [ $1 != addresses ] || echo 'Disassembled last 0 (of active 4)'; }";
+    let hatari = False::with(SOUND, order, "exit 0");
+    let mut server = frozen(&hatari);
+    load(&mut server, &hatari, "10 T play").unwrap();
+    server
+        .call("capture_code", ask_code(&hatari, "0x70000", 2))
+        .unwrap();
+    let asked = fs::read_to_string(hatari.path("hatari.symbols")).unwrap();
+    assert_eq!(
+        asked,
+        "new\nfree\nprofile on\nprofile off\nsymbols\nprofile addresses\n"
+    );
+}
+
+#[test]
+fn a_cancelled_capture_of_code_leaves_the_symbols() {
+    let once = "hit() { [ -z \"$ran\" ] || return 1; ran=1; \
+                echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    load(&mut server, &hatari, "10 T play").unwrap();
+    let call = json!({"name": "capture_code", "arguments": ask_code(&hatari, "0x70000", 2)});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    server.call("registers", json!({})).unwrap();
+    let asked = fs::read_to_string(hatari.path("hatari.symbols")).unwrap();
+    assert_eq!(asked, "new\nfree\nsymbols\n");
 }

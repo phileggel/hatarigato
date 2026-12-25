@@ -792,12 +792,12 @@ impl Hatarigato {
     }
 
     /// Run the frozen machine to its next frame, then for so many whole ones, and keep in a new
-    /// file each start of a routine that `load_symbols` gave a name, in order. A line is the
-    /// frame, where the first whole one is 1, and the name, such as `12 play_music`. A routine
-    /// starts when its first instruction runs, by a call, by a jump, by an interrupt or by a
-    /// loop back to it. A file that is already there is refused, and so are one above 16 MiB and
-    /// a frame with more starts than can be followed. Leaves the machine frozen, also when
-    /// cancelled, and then keeps nothing.
+    /// file each start of a routine that `load_symbols` gave a name, in order. A line is the frame,
+    /// where the first whole one is 1, and the name, such as `12 play_music`. A routine starts when
+    /// its first instruction runs, by a call, by a jump, by an interrupt or by a loop back to it. A
+    /// file that is already there is refused, and so are one above 16 MiB and a frame with more
+    /// starts than can be followed, or with a name at a `STOP` instruction where the processor
+    /// waits. Leaves the machine frozen, also when cancelled, and then keeps nothing.
     #[tool]
     async fn capture_calls(
         &self,

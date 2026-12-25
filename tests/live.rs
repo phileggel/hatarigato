@@ -603,3 +603,43 @@ fn each_start_of_a_routine_with_a_name_is_kept_in_order() {
     let request = json!({"condition": "pc = jumped_to", "frames": 3});
     server.call("run_until", request).unwrap();
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_name_where_the_processor_stops_is_refused_and_a_loop_is_not() {
+    let held = tempfile::tempdir().unwrap();
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    // `waits` is `stop #$2300`, which Hatari tells again and again while the processor waits.
+    // `turns` is a branch to itself: each time is a start.
+    let programs = [("waits", "4e71 4e72 2300 60f8"), ("turns", "4e71 60fe")];
+    for (name, program) in programs {
+        fs::write(held.path().join("names"), format!("70002 T {name}\n")).unwrap();
+        let program = program.replace(' ', "");
+        let write = json!({"address": "0x70000", "bytes": program});
+        server.call("write_memory", write).unwrap();
+        let write = json!({"address": "0x70", "bytes": "00070000"});
+        server.call("write_memory", write).unwrap();
+        let run = json!({"condition": "pc = $70002", "frames": 5});
+        server.call("run_until", run).unwrap();
+        // The next interrupt only comes back.
+        let write = json!({"address": "0x70010", "bytes": "4e73"});
+        server.call("write_memory", write).unwrap();
+        let write = json!({"address": "0x70", "bytes": "00070010"});
+        server.call("write_memory", write).unwrap();
+        let request = json!({"file": held.path().join("names")});
+        server.call("load_symbols", request).unwrap();
+        let request = json!({"file": held.path().join(name), "frames": 2});
+        let done = server.call("capture_calls", request);
+        if name == "waits" {
+            let refused = done.unwrap_err();
+            assert!(
+                refused.contains("`waits` is a STOP instruction"),
+                "{refused}"
+            );
+        } else {
+            assert!(done.unwrap()["starts"].as_u64().unwrap() > 1000);
+        }
+    }
+}

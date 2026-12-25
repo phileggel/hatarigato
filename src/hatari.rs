@@ -1,6 +1,6 @@
 //! One Hatari process: started, asked, ended.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -603,6 +603,7 @@ impl Hatari {
         }
         self.trace(None).await?;
         self.ask("profile off").await?;
+        self.name_again().await?;
         self.ask("b all").await.map(drop)
     }
 
@@ -788,7 +789,11 @@ impl Hatari {
     }
 
     async fn calls(&mut self, frames: u16) -> Result<String, String> {
-        let names: HashSet<String> = self.symbols.values().cloned().collect();
+        let names: HashMap<String, u32> = self
+            .symbols
+            .iter()
+            .map(|(at, name)| (name.clone(), *at))
+            .collect();
         let mut calls = String::new();
         // Hatari tells a routine as the machine comes to it. The one it is frozen at has not
         // started, and is of the next frame.
@@ -801,8 +806,24 @@ impl Hatari {
             })?;
             let first = next.take();
             next = self.at().await?;
-            let mut started: Vec<&str> =
-                told.lines().filter(|line| names.contains(*line)).collect();
+            let mut started: Vec<&str> = told
+                .lines()
+                .filter(|line| names.contains_key(*line))
+                .collect();
+            // Hatari tells a name again and again while the processor waits there.
+            let again: HashSet<&str> = started
+                .windows(2)
+                .filter(|two| two[0] == two[1])
+                .map(|two| two[0])
+                .collect();
+            for name in again {
+                if self.read_memory(names[name], 2).await? == [0x4e, 0x72] {
+                    return Err(format!(
+                        "`{name}` is a STOP instruction, whose starts cannot be told from its wait: \
+                         load the symbols without it"
+                    ));
+                }
+            }
             if next.is_some() && started.pop() != next.as_deref() {
                 return Err(format!(
                     "the starts of routines in frame {frame} cannot be told apart"
@@ -839,11 +860,16 @@ impl Hatari {
             );
         }
         self.next_frame().await?;
+        if !self.symbols.is_empty() {
+            // With names, the profiler also keeps each call, for as long as it runs.
+            self.ask("symbols free").await?;
+        }
         self.ask("profile on").await?;
         let mut done = self.run_until("pc = 1", frames).await.map(drop);
         // One that failed may have lost Hatari, and has said so.
         if self.frozen && !self.ended() {
             self.ask("profile off").await?;
+            self.name_again().await?;
         }
         let mut ran: Vec<Range<u32>> = Vec::new();
         // One that starts before can end inside. Below the ROM Hatari can have no memory, and would
@@ -874,6 +900,14 @@ impl Hatari {
             }
         }
         done.map(|()| ran)
+    }
+
+    /// Give the debugger the symbols that it had to let go of.
+    async fn name_again(&mut self) -> Result<(), String> {
+        if !self.symbols.is_empty() {
+            self.ask("symbols symbols").await?;
+        }
+        Ok(())
     }
 
     async fn next_frame(&mut self) -> Result<(), String> {
@@ -1726,6 +1760,10 @@ fn symbols(
             return Err(refused(&format!(
                 "a name has {NAME} ASCII characters at most"
             )));
+        }
+        if name.contains(['$', '?', '@', ';']) {
+            let why = format!("{name:?} holds one of $ ? @ ; and Hatari would cut it there");
+            return Err(refused(&why));
         }
         if !names.insert(name) {
             return Err(refused(&format!("{name:?} is there twice")));
