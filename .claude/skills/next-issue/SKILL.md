@@ -25,7 +25,8 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
    line per finding of the review, with what became of it, or `review: no finding`; for
    a tool, also that live run: the command, with `TOS=<image>` and never the
    image's path, the counts of tests passed and failed, and the commit. A later push
-   brings the body up to date, with a new live run. Move the issue to In review. A pull
+   brings the body up to date, with a new live run. A live run that fails is not run again
+   to pass: its failure is settled first, as `CLAUDE.md` says. Move the issue to In review. A pull
    request that gets no `Quality` run is in conflict with `main`, or not seen yet:
    `gh pr view <n> --json mergeable` tells which, asked again while it reads `UNKNOWN`. A
    conflict is settled at once, by merging `main` into the branch, and what was settled
