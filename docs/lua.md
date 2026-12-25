@@ -2,11 +2,10 @@
 
 The `script` tool runs a Lua 5.4 script on the open session, in one call. The script does
 what the other tools do, with loops and conditions, and the answer is the one value it returns:
-a number, a text, a list, or a table with names for keys.
+a number, a text, a list, or a table with names for keys. This one is for a frozen machine:
 
 ```lua
 -- How many frames until a counter in memory changes, 500 at most.
-freeze()
 local before = read_memory(0x4ba, 4)
 for frame = 1, 500 do
     run_until(1)
@@ -47,8 +46,9 @@ A function that returns nothing gives no value here. An address is a number, suc
 | `load_symbols(file, text, data, bss)`, where the last three can be left out | how many names were loaded |
 | `capture_calls(file, frames)` | how many starts were kept |
 
-Each needs the machine frozen or running as its tool does: a script that finds it running
-calls `freeze()` before it reads.
+Each needs the machine frozen or running, as its tool does. `freeze()` is refused on a frozen
+machine and `resume()` on a running one, and a script cannot ask which it is: say in a
+comment which one it is for.
 
 ## The language
 
@@ -71,7 +71,7 @@ limit:
 | Frames of the machine | 65535 |
 | Calls | 10000, of which 1000 for the keys and the mouse and 100 that write a file |
 | Memory | 64 MiB |
-| Time of the script itself, without that of the machine | 10 seconds of the processor |
+| Work of the script itself, without that of the machine | some 20 million Lua instructions, and 10 seconds of the processor |
 | What it returns | 1 MiB |
 
 What it did to the machine stays, and so do the files it wrote. A script that is cancelled
