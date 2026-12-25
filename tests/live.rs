@@ -126,6 +126,7 @@ fn the_frozen_machine_does_not_move_and_the_resumed_one_does() {
         server.call("registers", json!({})).unwrap() != seen[0]
     });
     assert!(moved);
+    server.call("resume", json!({})).unwrap();
     // The ROM of this image is at 0xfc0000, and the machine runs in it.
     let pc = seen[0]["pc"].as_str().unwrap();
     assert!(pc.starts_with("0x00fc"), "{pc}");
