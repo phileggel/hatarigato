@@ -923,8 +923,10 @@ fn an_interrupted_command_leaves_no_hatari_and_no_button_down() {
     let _alone = alone();
     let held = tempfile::tempdir().unwrap();
     let (file, pressed) = (held.path().join("a.lua"), held.path().join("a.sav"));
+    // Nothing reads the mouse before the desktop is there.
     let text = format!(
-        "mouse_button('left', 'press') freeze() save_state('{}') while true do end",
+        "freeze() run_until(400) resume() mouse_button('left', 'press')
+         freeze() save_state('{}') while true do end",
         pressed.display()
     );
     fs::write(&file, text).unwrap();

@@ -1324,9 +1324,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 async fn told_to_end() -> &'static str {
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM can be handled");
     let mut int = signal(SignalKind::interrupt()).expect("SIGINT can be handled");
+    // `nohup` has it ignored, so that a command outlives its terminal.
+    let mut hup = (!ignored(libc::SIGHUP))
+        .then(|| signal(SignalKind::hangup()).expect("SIGHUP can be handled"));
     tokio::select! {
         _ = term.recv() => "ended by SIGTERM",
         _ = int.recv() => "ended by SIGINT",
+        _ = async { hup.as_mut().unwrap().recv().await }, if hup.is_some() => "ended by SIGHUP",
+    }
+}
+
+/// Whether this process was started with a signal ignored.
+fn ignored(signal: i32) -> bool {
+    // SAFETY: all zeros is a valid sigaction, there for the whole call, which changes nothing.
+    unsafe {
+        let mut held: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut held) == 0
+            && held.sa_sigaction == libc::SIG_IGN
     }
 }
 

@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -1372,7 +1372,7 @@ fn a_script_that_fails_says_at_which_line_and_why() {
             "\nreturn x.y",
             "script:2: attempt to index a nil value (global 'x')",
         ),
-        ("\n\nreturn (", "script:3: unexpected symbol near '+'"),
+        ("\n\nreturn (", "script:3: unexpected symbol near <eof>"),
         ("\nfreeze()", "script:2: the machine is frozen"),
         (
             "local function f()\nreturn 1 end\nreturn f() + read_memory(0xa00000, 2)",
@@ -3012,7 +3012,7 @@ fn a_script_that_does_not_end_well_fails_the_command_with_the_reason() {
     let done = done.unwrap();
     assert_eq!(done.status.code(), Some(1));
     let told = String::from_utf8(done.stderr).unwrap();
-    assert!(told.starts_with("nothing was written: "), "{told}");
+    assert!(told.starts_with("the answer was not written: "), "{told}");
 }
 
 #[test]
@@ -3080,25 +3080,35 @@ fn the_command_refuses_what_it_cannot_run_before_hatari_starts() {
     assert!(!Path::new(&hatari.path("hatari.started")).exists());
 }
 
+/// Hatari and the script of a command, once both are there.
+fn both(command: &Child) -> Vec<u32> {
+    let started = Instant::now();
+    loop {
+        let held = children(command.id());
+        if held.len() == 2 {
+            return held;
+        }
+        assert!(started.elapsed() < common::LIMIT, "no script runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn send(command: &Child, signal: i32) {
+    // SAFETY: the child is not reaped yet, so its pid is still its own.
+    unsafe { libc::kill(command.id() as i32, signal) };
+}
+
 #[test]
 fn an_interrupted_command_leaves_nothing() {
     let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
         for text in ["while true do end", "freeze() run_until('pc = 0', 9)"] {
             let mut child = command(&hatari, text, &[])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let started = Instant::now();
-            let held = loop {
-                let held = children(child.id());
-                if held.len() == 2 {
-                    break held;
-                }
-                assert!(started.elapsed() < common::LIMIT, "no script runs");
-                std::thread::sleep(Duration::from_millis(10));
-            };
+            let held = both(&child);
             let why = match signal {
                 // Whoever reads the answer is gone.
                 libc::SIGPIPE => {
@@ -3106,8 +3116,7 @@ fn an_interrupted_command_leaves_nothing() {
                     "no longer reads"
                 }
                 _ => {
-                    // SAFETY: the child is not reaped yet, so its pid is still its own.
-                    unsafe { libc::kill(child.id() as i32, signal) };
+                    send(&child, signal);
                     "ended by SIG"
                 }
             };
@@ -3150,4 +3159,70 @@ fn a_script_is_given_as_a_text_or_as_a_file_and_not_both() {
     fs::write(&lua, "\nerror('changed')").unwrap();
     let refused = server.call("script", json!({"file": lua})).unwrap_err();
     assert_eq!(refused, "script:2: changed\nThe machine is frozen.");
+}
+
+#[test]
+fn a_command_told_to_outlive_its_terminal_does() {
+    let hatari = False::sound();
+    let ever = command(&hatari, "while true do end", &[]);
+    let mut nohup = Command::new("nohup");
+    nohup.arg(ever.get_program()).args(ever.get_args());
+    for (name, value) in ever.get_envs() {
+        nohup.env(name, value.unwrap());
+    }
+    let nohup = nohup.stdin(Stdio::null()).stdout(Stdio::piped());
+    let child = nohup.stderr(Stdio::piped()).spawn().unwrap();
+    both(&child);
+    send(&child, libc::SIGHUP);
+    std::thread::sleep(Duration::from_millis(300));
+    send(&child, libc::SIGTERM);
+    let told = String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap();
+    assert!(told.contains("ended by SIGTERM"), "{told}");
+}
+
+#[test]
+fn a_command_whose_answer_is_not_read_can_be_interrupted() {
+    let hatari = False::sound();
+    let text = "for i = 1, 1000000 do end return ('x'):rep(500000)";
+    let mut command = command(&hatari, text, &[]);
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    both(&child);
+    let started = Instant::now();
+    while !children(child.id()).is_empty() {
+        assert!(started.elapsed() < common::LIMIT, "Hatari does not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    send(&child, libc::SIGINT);
+    let sent = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if sent.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("still running");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn a_hatari_that_falls_after_the_last_call_of_a_command_is_told() {
+    let hatari = False::sound();
+    let mut command = command(&hatari, "for i = 1, 6000000 do end return 1", &[]);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    let falls = both(&child).into_iter().find(|pid| {
+        let words = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+        words.contains("--tos")
+    });
+    // SAFETY: it falls while the script computes, so its pid is still its own.
+    unsafe { libc::kill(falls.unwrap() as i32, libc::SIGSEGV) };
+    let done = child.wait_with_output().unwrap();
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert!(
+        told.starts_with("Hatari ended on its own: signal 11"),
+        "{told}"
+    );
+    // The script ended well all the same.
+    assert_eq!((done.status.code(), &*done.stdout), (Some(0), &b"1\n"[..]));
 }

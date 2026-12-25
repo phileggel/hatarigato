@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 
 use crate::{StartRequest, script, started};
@@ -22,16 +23,23 @@ pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
     let text = script::text(&file)?;
     let mut session = Some(started(request).await?);
     let done = script::run(&mut session, &text, &CancellationToken::new()).await;
-    let ended = match &mut session {
-        Some(hatari) => hatari.end().await.map(drop),
-        None => Ok(()),
-    };
-    writeln!(io::stdout(), "{}", done?).map_err(|why| format!("nothing was written: {why}"))?;
-    // The script ended well all the same.
-    if let Err(why) = ended {
+    // A Hatari that fell since the last call is told, and the script ended well all the same.
+    let mut fell = None;
+    if let Some(hatari) = &mut session {
+        fell = hatari.died().await;
+        if fell.is_none() {
+            fell = hatari.end().await.err();
+        }
+    }
+    let value = done?;
+    if let Some(why) = fell {
         eprintln!("{why}");
     }
-    Ok(())
+    // It waits for whoever reads it, and a signal is still to be heard meanwhile.
+    spawn_blocking(move || writeln!(io::stdout(), "{value}"))
+        .await
+        .map_err(|why| why.to_string())?
+        .map_err(|why| format!("the answer was not written: {why}"))
 }
 
 /// The machine, as the tool `start` is asked for it, and the file of the script.
