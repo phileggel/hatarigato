@@ -117,6 +117,7 @@ while read -r _ word value <&3; do
     [ "$value" = VBL ] && {{ frame=$((${{frame:-100}} + 1)); value=$frame; }}
     [ "$word" = e ] && value "$value"
     [ "$word" = b ] && {{ printf '1. CPU breakpoint condition(s) matched 1 times.\n\t%s\n' "$value"; debugger; }}
+    [ "$word" = setopt ] && echo "$value" >> "$0.speed"
     case $word in keydown | keyup) event "$word" "$value" ;; quit) quit ;; esac
 done
 "#
@@ -1405,7 +1406,7 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
         there,
         json!({"returned": [
         "_G", "_VERSION", "assert", "capture", "capture_calls", "capture_code", "capture_frames",
-        "capture_sound", "error", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
+        "capture_sound", "error", "fast_forward", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
         "string", "table", "tonumber", "tostring", "type", "write_memory"]})
@@ -2423,4 +2424,44 @@ fn a_run_goes_at_full_speed_and_a_resumed_machine_at_its_own() {
     }));
     server.call("resume", json!({})).unwrap();
     assert_eq!(speed(), told + "--fast-forward yes\n--fast-forward no\n");
+}
+
+#[test]
+fn a_machine_keeps_the_speed_it_was_told() {
+    let hatari = False::with(SOUND, "", "exit 0");
+    let mut server = hatari.server();
+    let on = json!({"on": true});
+    server.call("fast_forward", on.clone()).unwrap_err();
+    server.call("start", hatari.request()).unwrap();
+    let speed = || {
+        let told = fs::read_to_string(hatari.path("hatari.speed")).unwrap_or_default();
+        let _ = fs::remove_file(hatari.path("hatari.speed"));
+        told.replace("--fast-forward ", "")
+    };
+    assert_eq!(
+        server.call("fast_forward", on.clone()).unwrap(),
+        json!({"fast_forward": true, "state": "running"})
+    );
+    assert_eq!(speed(), "yes\n");
+
+    // What freezes it for an instant, or for a run, leaves it that speed.
+    let floppy = json!({"file": hatari.path("disk.st")});
+    server.call("insert_floppy", floppy).unwrap();
+    // The first is of the other Hatari that tries the floppy.
+    assert_eq!(speed(), "yes\nyes\n");
+    server.call("freeze", json!({})).unwrap();
+    server.call("resume", json!({})).unwrap();
+    assert_eq!(speed(), "yes\n");
+
+    // Frozen, it has it once it runs, from a script too.
+    server.call("freeze", json!({})).unwrap();
+    assert_eq!(
+        server.call("fast_forward", json!({"on": false})).unwrap(),
+        json!({"fast_forward": false, "state": "frozen"})
+    );
+    server.call("resume", json!({})).unwrap();
+    assert_eq!(speed(), "no\n");
+    let script = json!({"script": "fast_forward(true) freeze() fast_forward(false) resume()"});
+    server.call("script", script).unwrap();
+    assert_eq!(speed(), "yes\nno\n");
 }

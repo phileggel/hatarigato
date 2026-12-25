@@ -54,6 +54,7 @@ const FILES: u32 = 100;
 enum Said {
     Freeze,
     Resume,
+    FastForward(bool),
     Registers,
     Hardware,
     RunUntil(String, u16),
@@ -167,7 +168,7 @@ async fn call_on(
     context: &RequestContext<RoleServer>,
 ) -> Result<Value, String> {
     match call {
-        Said::InsertFloppy(_) => up(session).await?,
+        Said::InsertFloppy(_) | Said::FastForward(_) => up(session).await?,
         Said::Freeze
         | Said::PressKey(_)
         | Said::MoveMouse(..)
@@ -222,6 +223,7 @@ async fn call_on(
         let done = match call {
             Said::Freeze => json!(hatari.freeze().await?),
             Said::Resume => json!(hatari.resume().await?),
+            Said::FastForward(on) => json!(hatari.fast_forward(on).await?),
             Said::Registers => json!(hatari.registers().await?),
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
@@ -413,6 +415,9 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
 
     give(&lua, "freeze", |_, ()| ask(Said::Freeze).map(drop))?;
     give(&lua, "resume", |_, ()| ask(Said::Resume).map(drop))?;
+    give(&lua, "fast_forward", |_, on| {
+        ask(Said::FastForward(on)).map(drop)
+    })?;
     give(&lua, "run_until", |_, (condition, frames)| {
         Ok(ask(Said::RunUntil(condition, frames))? == json!(true))
     })?;
