@@ -1123,11 +1123,13 @@ impl Hatari {
     /// Press a button of the running machine's mouse, hold it for a few frames, and release it.
     pub async fn click(&mut self, button: u8) -> Result<(), String> {
         self.can_push(button, true)?;
-        let mouse = self.mouse().await?;
+        let mouse = Arc::new(self.mouse().await?);
         self.trace(Some(MOUSE)).await?;
         let mut done = self.push(&mouse, button, true).await;
         if done.is_ok() {
             done = self.runs_for(HELD_FOR).await;
+        }
+        if self.held & button != 0 {
             // Whatever came of it: no button is left down.
             let up = self.push(&mouse, button, false).await;
             done = done.and(up);
@@ -1140,7 +1142,7 @@ impl Hatari {
     /// Press or release a button of the running machine's mouse.
     pub async fn press_button(&mut self, button: u8, down: bool) -> Result<(), String> {
         self.can_push(button, down)?;
-        let mouse = self.mouse().await?;
+        let mouse = Arc::new(self.mouse().await?);
         self.trace(Some(MOUSE)).await?;
         let done = self.push(&mouse, button, down).await;
         // A machine that is gone or was frozen by hand is told first.
@@ -1159,7 +1161,7 @@ impl Hatari {
             let released = if self.frozen {
                 self.held ^= button;
                 match self.mouse().await {
-                    Ok(mouse) => mouse.button(number(button), false).map_err(no_window),
+                    Ok(mouse) => push_button(&Arc::new(mouse), button, false).await,
                     Err(why) => Err(why),
                 }
             } else {
@@ -1180,10 +1182,14 @@ impl Hatari {
 
     /// Press or release a button, and wait until the keyboard chip told it. One whose press was
     /// not told is released.
-    async fn push(&mut self, mouse: &Mouse, button: u8, down: bool) -> Result<(), String> {
+    async fn push(&mut self, mouse: &Arc<Mouse>, button: u8, down: bool) -> Result<(), String> {
         let mut from = self.output.end();
-        mouse.button(number(button), down).map_err(no_window)?;
-        self.held ^= button;
+        // A press that failed can have been taken: it is down until a release says otherwise.
+        self.held |= button;
+        push_button(mouse, button, down).await?;
+        if !down {
+            self.held ^= button;
+        }
         let mut told = Vec::new();
         for _ in 0..SETTLED {
             sleep(FRAME).await;
@@ -1193,7 +1199,7 @@ impl Hatari {
             }
         }
         if down {
-            mouse.button(number(button), false).map_err(no_window)?;
+            push_button(mouse, button, false).await?;
             self.held ^= button;
         }
         Err("the machine was told nothing: its program may read the mouse in another way".into())
@@ -1695,6 +1701,17 @@ impl Drop for Folder<'_> {
 /// The number that X gives a button of the mouse.
 fn number(button: u8) -> u8 {
     if button == LEFT { 1 } else { 3 }
+}
+
+/// Send a press or a release, and wait until the display has it.
+async fn push_button(mouse: &Arc<Mouse>, button: u8, down: bool) -> Result<(), String> {
+    let mouse = mouse.clone();
+    // It goes on when nobody waits for it any more, and the event is not lost.
+    let sent = tokio::task::spawn_blocking(move || mouse.button(number(button), down));
+    match timeout(ANSWER, sent).await {
+        Ok(Ok(sent)) => sent.map_err(no_window),
+        _ => Err("the X display does not answer".into()),
+    }
 }
 
 fn no_window(why: impl Display) -> String {
@@ -2529,6 +2546,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_display_that_does_not_answer_holds_up_nothing_else() {
+        let (mouse, display) = crate::mouse::tests::faked();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(display);
+        });
+        let mouse = Arc::new(mouse);
+        let begun = std::time::Instant::now();
+        let sent = timeout(Duration::from_millis(100), push_button(&mouse, LEFT, true));
+        assert!(sent.await.is_err());
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        late.join().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "needs a ROM image in $TOS and a display"]
     async fn no_button_is_left_down() {
         let settings = Settings {
@@ -2600,6 +2632,15 @@ mod tests {
         assert!(hatari.frozen);
         hatari.resume().await.unwrap();
         all_up(&mut hatari, "a press seen by hand").await;
+
+        // The display took the press, for all that is known, and is gone before it said so.
+        let (mouse, display) = crate::mouse::tests::faked();
+        drop(display);
+        let refused = hatari.push(&Arc::new(mouse), LEFT, true).await.unwrap_err();
+        assert!(refused.starts_with("Hatari's window cannot"), "{refused}");
+        assert_eq!(hatari.held, LEFT);
+        hatari.press_button(LEFT, false).await.unwrap_err();
+        assert_eq!(hatari.held, 0);
     }
 
     #[tokio::test]

@@ -138,7 +138,7 @@ impl Mouse {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
@@ -150,9 +150,9 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_button_is_sent_only_once_the_display_has_taken_it() {
-        let (ours, mut server) = UnixStream::pair().unwrap();
+    /// A mouse on a display that is the other end of this stream.
+    pub fn faked() -> (Mouse, UnixStream) {
+        let (ours, server) = UnixStream::pair().unwrap();
         let (stream, _) = DefaultStream::from_unix_stream(ours).unwrap();
         let setup = Setup {
             resource_id_mask: 0xffff,
@@ -165,6 +165,12 @@ mod tests {
             size: (640, 400),
             at: (320, 200),
         };
+        (mouse, server)
+    }
+
+    #[test]
+    fn a_button_is_sent_only_once_the_display_has_taken_it() {
+        let (mouse, mut server) = faked();
         let (told, sent) = mpsc::channel();
         thread::spawn(move || told.send(mouse.button(1, false).is_ok()));
         // The event, of 44 bytes, then a question, of 4: the server has read the one when it
