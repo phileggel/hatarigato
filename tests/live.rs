@@ -6,10 +6,18 @@ mod common;
 
 use std::env;
 use std::fs;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{Server, children, gone};
 use serde_json::{Value, json};
+
+/// For a test that opens a window, for as long as it lasts: another window that opens over it takes
+/// the pointer from it, and Hatari has the machine's mouse move.
+fn alone() -> MutexGuard<'static, ()> {
+    static DISPLAY: Mutex<()> = Mutex::new(());
+    DISPLAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The ROM image, absolute: the tests do not run where the command is typed.
 fn tos() -> String {
@@ -50,6 +58,7 @@ fn a_session_with_a_floppy_is_the_same_process_a_minute_later() {
 #[test]
 #[ignore = "needs a ROM image in $TOS"]
 fn hidden_it_needs_no_display_and_shown_it_opens_one() {
+    let _alone = alone();
     let nowhere = [("DISPLAY", ""), ("WAYLAND_DISPLAY", "")];
     let mut server = Server::start_with(&nowhere);
     server.handshake();
@@ -394,6 +403,7 @@ const LISTENS: &str = "\\x41\\xf9\\x00\\x06\\x10\\x00\\x61\\x20\\x02\\x00\\x00\\
 #[test]
 #[ignore = "needs a ROM image in $TOS and a display"]
 fn a_script_plays_a_scenario_that_the_machine_receives() {
+    let _alone = alone();
     let held = tempfile::tempdir().unwrap();
     let floppy = |name: &str, mark: u8| {
         let mut held_there = vec![0; 720 * 1024];
@@ -675,6 +685,7 @@ fn a_program_of_the_floppy_starts_by_itself() {
 #[test]
 #[ignore = "needs a ROM image in $TOS and a display"]
 fn a_double_click_opens_an_icon_each_time() {
+    let _alone = alone();
     let held = tempfile::tempdir().unwrap();
     let floppy = held.path().join("a disk.st");
     fs::write(&floppy, common::floppy::made()).unwrap();

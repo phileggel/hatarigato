@@ -2163,6 +2163,10 @@ fn told(status: ExitStatus) -> String {
 mod tests {
     use super::*;
 
+    /// For a test that opens a window, for as long as it lasts: another window that opens over it
+    /// takes the pointer from it, and Hatari has the machine's mouse move.
+    static DISPLAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn started() -> Hatari {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
@@ -2635,6 +2639,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS and a display"]
     async fn a_program_that_reads_the_mouse_itself_follows_it() {
+        let _alone = DISPLAY.lock().await;
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
@@ -2755,6 +2760,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS and a display"]
     async fn no_button_is_left_down() {
+        let _alone = DISPLAY.lock().await;
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
