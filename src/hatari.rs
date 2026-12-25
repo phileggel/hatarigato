@@ -1810,6 +1810,13 @@ impl Hatari {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         if let Ok(Ok(status)) = timeout(END, self.child.wait()).await {
+            // Another signal is a fall of its own, that took its time.
+            if status
+                .signal()
+                .is_some_and(|signal| signal != libc::SIGTERM)
+            {
+                return Err(self.fell(status).await);
+            }
             return Ok((Ended::Terminated, told(status)));
         }
         let _ = self.child.start_kill();

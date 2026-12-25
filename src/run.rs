@@ -31,13 +31,19 @@ pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
         }
     }
     let value = done?;
+    // Told first: the answer may never be read.
+    if let Some(why) = &fell {
+        eprintln!("{why}");
+    }
     // It waits for whoever reads it, and a signal is still to be heard meanwhile.
     spawn_blocking(move || writeln!(io::stdout(), "{value}"))
         .await
         .map_err(|why| why.to_string())?
         .map_err(|why| format!("the answer was not written: {why}"))?;
-    // The answer is right all the same: the script made its last call before.
-    fell.map_or(Ok(()), Err)
+    match fell {
+        Some(_) => Err("the script ended well, and Hatari did not".into()),
+        None => Ok(()),
+    }
 }
 
 /// The machine, as the tool `start` is asked for it, the file of the script, and what the script
