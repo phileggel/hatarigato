@@ -1,4 +1,5 @@
 mod hatari;
+mod mouse;
 mod screen;
 mod script;
 
@@ -181,6 +182,69 @@ struct CaptureRequest {
 #[derive(Serialize, JsonSchema)]
 struct Kept {
     file: PathBuf,
+    state: State,
+}
+
+/// The longest move of the mouse, in pixels: two seconds of it.
+const FAR: i32 = 3200;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveRequest {
+    /// Pixels of the machine's screen to the right, or to the left when negative.
+    x: i32,
+    /// Pixels down, or up when negative.
+    y: i32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PointRequest {
+    /// Pixels from the left of the machine's screen.
+    x: i32,
+    /// Pixels from its top.
+    y: i32,
+    /// Where the program keeps x, a signed 16-bit word, in hexadecimal, such as 0x70000.
+    x_address: String,
+    /// Where it keeps y, in the same way.
+    y_address: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Moved {
+    x: i32,
+    y: i32,
+    state: State,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Button {
+    Left,
+    Right,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Click,
+    Press,
+    Release,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ButtonRequest {
+    /// Which button.
+    button: Button,
+    /// What to do with it.
+    action: Action,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Pushed {
+    button: Button,
+    action: Action,
     state: State,
 }
 
@@ -388,6 +452,74 @@ impl Hatarigato {
         over(&mut session, done)?;
         Ok(Json(Pressed {
             scancode: format!("{scancode:#04x}"),
+            state: State::Running,
+        }))
+    }
+
+    /// Move the mouse of the running machine by so many pixels, smoothly, and check that the
+    /// machine was told of all of it. Each program makes its own position of it: to go to a
+    /// position, use `point_mouse`. The session needs its window.
+    #[tool]
+    async fn move_mouse(
+        &self,
+        Parameters(request): Parameters<MoveRequest>,
+    ) -> Result<Json<Moved>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, false).await?;
+        let (x, y) = (request.x, request.y);
+        if !(-FAR..=FAR).contains(&x) || !(-FAR..=FAR).contains(&y) {
+            return Err(format!("a move is of {FAR} pixels at most each way"));
+        }
+        let done = session.as_mut().unwrap().move_mouse(x, y).await;
+        over(&mut session, done)?;
+        Ok(Json(Moved {
+            x,
+            y,
+            state: State::Running,
+        }))
+    }
+
+    /// Move the mouse of the running machine until the program has its pointer at a position,
+    /// read where the program keeps it. An error when it does not get there. The session needs
+    /// its window.
+    #[tool]
+    async fn point_mouse(
+        &self,
+        Parameters(request): Parameters<PointRequest>,
+    ) -> Result<Json<Moved>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, false).await?;
+        let kept = [address(&request.x_address)?, address(&request.y_address)?];
+        let (x, y) = (request.x, request.y);
+        let done = session.as_mut().unwrap().point_mouse((x, y), kept).await;
+        over(&mut session, done)?;
+        Ok(Json(Moved {
+            x,
+            y,
+            state: State::Running,
+        }))
+    }
+
+    /// Click a button of the running machine's mouse, or press it and leave it down for a drag,
+    /// or release it, and check that the machine was told. The session needs its window.
+    #[tool]
+    async fn mouse_button(
+        &self,
+        Parameters(request): Parameters<ButtonRequest>,
+    ) -> Result<Json<Pushed>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, false).await?;
+        let hatari = session.as_mut().unwrap();
+        let left = matches!(request.button, Button::Left);
+        let done = match request.action {
+            Action::Click => hatari.click(left).await,
+            Action::Press => hatari.press_button(left, true).await,
+            Action::Release => hatari.press_button(left, false).await,
+        };
+        over(&mut session, done)?;
+        Ok(Json(Pushed {
+            button: request.button,
+            action: request.action,
             state: State::Running,
         }))
     }

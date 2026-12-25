@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::mouse::Mouse;
 use crate::screen;
 
 /// The oldest Hatari this is known to drive.
@@ -77,6 +78,18 @@ const TURNS: u16 = 150;
 /// How many frames a key is held for: a program that looks at its keys once in a few must see
 /// it down, and the ROM must not repeat it.
 const HELD_FOR: u64 = 5;
+
+/// How far the mouse goes in one frame, in pixels: a screen's width takes a fifth of a second.
+const STEP: i32 = 32;
+const FRAME: Duration = Duration::from_millis(20);
+
+/// How many frames the machine has to be told of the mouse, and how many times a program has to
+/// bring its pointer where it is asked.
+const SETTLED: u32 = 25;
+const TRIES: u32 = 8;
+
+/// The pixels of the window for one of the machine's, the size of its screen, and a position.
+type Look = ((i32, i32), (i32, i32), (i32, i32));
 
 pub struct Settings {
     pub tos: PathBuf,
@@ -213,6 +226,7 @@ pub struct Hatari {
     kind: String,
     tos: PathBuf,
     memory_kib: u32,
+    window: bool,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -279,6 +293,8 @@ impl Hatari {
                     "dummy"
                 },
             )
+            // A button held in its window would else keep the pointer of whoever is there.
+            .env("SDL_MOUSE_AUTO_CAPTURE", "0")
             .stdin(Stdio::piped())
             .stdout(writer)
             .stderr(stderr)
@@ -311,6 +327,7 @@ impl Hatari {
             kind,
             tos: tos.clone(),
             memory_kib: settings.memory_kib,
+            window: settings.window,
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -754,6 +771,181 @@ impl Hatari {
         )
     }
 
+    /// Move the mouse of the running machine by so many of its pixels, in small steps, and check
+    /// what its keyboard chip tells the program.
+    pub async fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), String> {
+        let zoom = self.look(None).await?.0;
+        let told = self.glide(x, y, zoom).await?;
+        if told == (x, y) {
+            return Ok(());
+        }
+        Err(format!(
+            "the machine was told of a move of {}, {}, and not {x}, {y}: its program may read \
+             the mouse in another way, or someone moved it",
+            told.0, told.1
+        ))
+    }
+
+    /// Move the mouse until the program has its pointer where it is asked, by the two words
+    /// where it keeps the position.
+    pub async fn point_mouse(&mut self, to: (i32, i32), kept: [u32; 2]) -> Result<(), String> {
+        for address in kept {
+            self.holds(address, 2, false)?;
+        }
+        let (zoom, size, mut at) = self.look(Some(kept)).await?;
+        if !(0..size.0).contains(&to.0) || !(0..size.1).contains(&to.1) {
+            return Err(format!(
+                "{}, {} is not on the screen, which has {} by {} pixels",
+                to.0, to.1, size.0, size.1
+            ));
+        }
+        // More than once for a program that makes less or more of a move than it is.
+        for _ in 0..TRIES {
+            if at == to {
+                return Ok(());
+            }
+            let (x, y) = (to.0 - at.0, to.1 - at.1);
+            self.glide(x.clamp(-640, 640), y.clamp(-400, 400), zoom)
+                .await?;
+            for _ in 0..TRIES {
+                at = self.look(Some(kept)).await?.2;
+                if at == to {
+                    return Ok(());
+                }
+                sleep(FRAME * 3).await;
+            }
+        }
+        Err(format!(
+            "the pointer is at {}, {}, and not at {}, {}",
+            at.0, at.1, to.0, to.1
+        ))
+    }
+
+    /// Press a button of the running machine's mouse, hold it for a few frames, and release it.
+    pub async fn click(&mut self, left: bool) -> Result<(), String> {
+        self.press_button(left, true).await?;
+        let held = self.runs_for(HELD_FOR).await;
+        self.press_button(left, false).await?;
+        held
+    }
+
+    /// Press or release a button of the running machine's mouse.
+    pub async fn press_button(&mut self, left: bool, down: bool) -> Result<(), String> {
+        let mouse = self.mouse().await?;
+        let mut from = self.trace(true).await?;
+        let sent = mouse.button(if left { 1 } else { 3 }, down);
+        let bit = if left { 2 } else { 1 };
+        let mut told = Vec::new();
+        for _ in 0..SETTLED {
+            sleep(FRAME).await;
+            from = self.told_by_mouse(from, &mut told);
+            if packets(&told).any(|(buttons, ..)| (buttons & bit != 0) == down) {
+                break;
+            }
+        }
+        self.trace(false).await?;
+        sent.map_err(|why| format!("Hatari's window cannot be reached: {why}"))?;
+        if packets(&told).any(|(buttons, ..)| (buttons & bit != 0) == down) {
+            return Ok(());
+        }
+        Err(
+            "the machine was told nothing: the button may be so already, or its program may \
+             read the mouse in another way"
+                .into(),
+        )
+    }
+
+    async fn mouse(&self) -> Result<Mouse, String> {
+        if !self.window {
+            return Err(
+                "the mouse goes through Hatari's window, and this session has none: \
+                        start it with `window`"
+                    .into(),
+            );
+        }
+        let process = self.child.id().ok_or("Hatari is gone")?;
+        let found = tokio::task::spawn_blocking(move || Mouse::over(process));
+        match timeout(ANSWER, found).await {
+            Ok(Ok(found)) => {
+                found.map_err(|why| format!("Hatari's window cannot be reached: {why}"))
+            }
+            _ => Err("the X display does not answer".into()),
+        }
+    }
+
+    /// Stop the machine for an instant to see how many pixels of the window one of its own
+    /// takes, the size of its screen, and the position kept at two addresses.
+    async fn look(&mut self, kept: Option<[u32; 2]>) -> Result<Look, String> {
+        self.freeze().await?;
+        let seen = async {
+            let mode = self.read_memory(0xff8260, 1).await?[0] & 3;
+            let mut at = [0; 2];
+            for (one, address) in at.iter_mut().zip(kept.into_iter().flatten()) {
+                let word = self.read_memory(address, 2).await?;
+                *one = i32::from(i16::from_be_bytes([word[0], word[1]]));
+            }
+            let (zoom, size) = match (mode, self.machine) {
+                (_, Machine::Tt | Machine::Falcon) => {
+                    return Err("the mouse of a TT or a Falcon is not moved".into());
+                }
+                (0, _) => ((2, 2), (320, 200)),
+                (1, _) => ((1, 2), (640, 200)),
+                _ => return Err("the mouse is moved in low and in medium resolution".into()),
+            };
+            Ok((zoom, size, (at[0], at[1])))
+        }
+        .await;
+        if !self.ended() {
+            self.resume().await?;
+        }
+        seen
+    }
+
+    /// Move the mouse smoothly, and give the move that the machine's keyboard chip told.
+    async fn glide(&mut self, x: i32, y: i32, zoom: (i32, i32)) -> Result<(i32, i32), String> {
+        let mut mouse = self.mouse().await?;
+        let mut from = self.trace(true).await?;
+        let mut told = Vec::new();
+        let sum = |told: &[u8]| packets(told).fold((0, 0), |sum, (_, x, y)| (sum.0 + x, sum.1 + y));
+        let steps = (x.abs().max(y.abs()) + STEP - 1) / STEP;
+        let mut sent = Ok(());
+        for step in 1..=steps {
+            let part = |all: i32| all * step / steps - all * (step - 1) / steps;
+            sent = sent.and_then(|()| mouse.by(part(x) * zoom.0, part(y) * zoom.1));
+            sleep(FRAME).await;
+            from = self.told_by_mouse(from, &mut told);
+        }
+        for _ in 0..SETTLED {
+            if sum(&told) == (x, y) {
+                break;
+            }
+            sleep(FRAME).await;
+            from = self.told_by_mouse(from, &mut told);
+        }
+        self.trace(false).await?;
+        sent.map_err(|why| format!("Hatari's window cannot be reached: {why}"))?;
+        Ok(sum(&told))
+    }
+
+    /// Have Hatari tell each byte its keyboard chip sends, or no more. Gives where that starts.
+    async fn trace(&mut self, on: bool) -> Result<usize, String> {
+        let from = self.output.end();
+        let what = if on { "ikbd_acia" } else { "none" };
+        self.tell(&format!("hatari-debug trace {what}")).await?;
+        Ok(from)
+    }
+
+    /// Add the bytes the keyboard chip sent since a point, and give where the next ones start.
+    fn told_by_mouse(&self, from: usize, told: &mut Vec<u8>) -> usize {
+        let text = self.output.since(from);
+        let whole = text.rfind('\n').map_or(0, |end| end + 1);
+        told.extend(text[..whole].lines().filter_map(|line| {
+            let byte = line.strip_prefix("ikbd acia prepare tx tsr=0x")?;
+            u8::from_str_radix(byte.split(' ').next()?, 16).ok()
+        }));
+        from + whole
+    }
+
     /// Copy a floppy image into the session's folder, once another Hatari has read it. For an
     /// image it does not know, Hatari ejects the one that is there. It takes one that is too
     /// short, and falls once the machine turns the disk.
@@ -1097,6 +1289,22 @@ fn value(marker: u32) -> String {
 }
 
 /// The first number in what the debugger answers to `e`.
+/// The mouse packets among the bytes of the keyboard chip: the buttons, then the move.
+fn packets(mut bytes: &[u8]) -> impl Iterator<Item = (u8, i32, i32)> {
+    std::iter::from_fn(move || {
+        loop {
+            match bytes {
+                [head @ 0xf8..=0xfb, x, y, rest @ ..] => {
+                    bytes = rest;
+                    return Some((head & 3, i32::from(*x as i8), i32::from(*y as i8)));
+                }
+                [_, rest @ ..] => bytes = rest,
+                [] => return None,
+            }
+        }
+    })
+}
+
 fn decimal(told: &str) -> Option<u64> {
     let digits = told
         .split_whitespace()
@@ -1703,5 +1911,94 @@ mod tests {
         hatari.freeze().await.unwrap();
         let held = hatari.read_memory(0x60000, 3).await.unwrap();
         assert_eq!(held, [0x05, 0x85, 0xee]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS and a display"]
+    async fn a_program_that_reads_the_mouse_itself_follows_it() {
+        let settings = Settings {
+            tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
+            floppy: None,
+            machine: Machine::St,
+            memory_kib: 1024,
+            window: true,
+        };
+        let mut hatari = Hatari::start(&settings).await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        // For ever: wait for the head of a packet, and add the two bytes that follow to the words
+        // at $60000 and $60002.
+        let program = "$61 $20 $02 $00 $00 $fc $0c $00 $00 $f8 $66 $f4 \
+                       $61 $14 $48 $80 $d1 $79 $00 $06 $00 $00 \
+                       $61 $0a $48 $80 $d1 $79 $00 $06 $00 $02 $60 $de \
+                       $08 $38 $00 $00 $fc $00 $67 $f8 $10 $38 $fc $02 $4e $75";
+        hatari.freeze().await.unwrap();
+        hatari
+            .write_memory(0x60000, &[0, 160, 0, 100])
+            .await
+            .unwrap();
+        hatari.resume().await.unwrap();
+        run(&mut hatari, program).await.unwrap();
+        let kept = [0x60000, 0x60002];
+        for to in [(0, 0), (319, 199), (1, 198), (160, 100), (161, 100)] {
+            hatari.point_mouse(to, kept).await.unwrap();
+            assert_eq!(hatari.look(Some(kept)).await.unwrap().2, to);
+        }
+        // Three widths of the screen, which no window holds, and quickly.
+        let from = std::time::Instant::now();
+        hatari.move_mouse(-960, 300).await.unwrap();
+        assert!(from.elapsed() < Duration::from_millis(1200));
+        assert_eq!(hatari.look(Some(kept)).await.unwrap().2, (161 - 960, 400));
+        hatari.move_mouse(960, -300).await.unwrap();
+
+        // In medium resolution, two pixels across are one across the screen of the window.
+        run(&mut hatari, &format!("$11 $fc $00 $01 $82 $60 {program}"))
+            .await
+            .unwrap();
+        for to in [(639, 199), (161, 100)] {
+            hatari.point_mouse(to, kept).await.unwrap();
+            assert_eq!(hatari.look(Some(kept)).await.unwrap().2, to);
+        }
+        run(&mut hatari, &format!("$11 $fc $00 $00 $82 $60 {program}"))
+            .await
+            .unwrap();
+
+        // A drag: each button is told, and held while the pointer moves.
+        for left in [true, false] {
+            hatari.press_button(left, true).await.unwrap();
+            let again = hatari.press_button(left, true).await.unwrap_err();
+            assert!(again.contains("the machine was told nothing"), "{again}");
+            let mut told = Vec::new();
+            let from = hatari.output.end();
+            hatari.point_mouse((100, 50), kept).await.unwrap();
+            hatari.told_by_mouse(from, &mut told);
+            let held = if left { 2 } else { 1 };
+            assert!(packets(&told).count() >= 2);
+            assert!(packets(&told).all(|(buttons, ..)| buttons == held));
+            hatari.press_button(left, false).await.unwrap();
+            hatari.point_mouse((161, 100), kept).await.unwrap();
+        }
+        let from = hatari.output.end();
+        hatari.click(true).await.unwrap();
+        let mut told = Vec::new();
+        hatari.told_by_mouse(from, &mut told);
+        let buttons: Vec<u8> = packets(&told).map(|(buttons, ..)| buttons).collect();
+        assert_eq!(buttons, [2, 0]);
+        let refused = hatari.point_mouse((320, 0), kept).await.unwrap_err();
+        assert!(refused.contains("320, 0 is not on the screen"), "{refused}");
+        // A program that does nothing of it.
+        run(&mut hatari, "$60 $fe").await.unwrap();
+        let refused = hatari.point_mouse((5, 5), kept).await.unwrap_err();
+        assert_eq!(refused, "the pointer is at 161, 100, and not at 5, 5");
+        // One that has the mouse told in another way: $12 to the keyboard chip disables it.
+        run(&mut hatari, "$11 $fc $00 $12 $fc $02 $60 $fe")
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let refused = hatari.move_mouse(5, 5).await.unwrap_err();
+        assert!(
+            refused.starts_with("the machine was told of a move of 0, 0"),
+            "{refused}"
+        );
+        assert!(!hatari.frozen);
     }
 }
