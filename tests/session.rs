@@ -2,7 +2,9 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -3051,10 +3053,6 @@ fn the_command_refuses_what_it_cannot_run_before_hatari_starts() {
             "memory_kib: 14 KiB is no size",
         ),
         (
-            &["--tos", &tos, &lua, "--window"],
-            "--window: nothing goes after the script\nusage: ",
-        ),
-        (
             &["--tos", &tos, &absent],
             &format!("{absent}: No such file"),
         ),
@@ -3225,4 +3223,80 @@ fn a_hatari_that_falls_after_the_last_call_of_a_command_is_told() {
     );
     // The script ended well all the same.
     assert_eq!((done.status.code(), &*done.stdout), (Some(0), &b"1\n"[..]));
+}
+
+#[test]
+fn a_script_is_given_values() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let text = "local kinds = {} for i, one in ipairs({...}) do kinds[i] = math.type(one) or type(one) end \
+                return {kinds = kinds, all = {...}, count = select('#', ...)}";
+    let given = json!([
+        3,
+        -2,
+        2.5,
+        3.0,
+        "3",
+        "",
+        "\u{e9} \0 --tos",
+        9223372036854775807i64
+    ]);
+    let kinds = json!([
+        "integer", "integer", "float", "float", "string", "string", "string", "integer"
+    ]);
+    let done = server.call("script", json!({"script": text, "values": given}));
+    let returned = json!({"kinds": kinds, "all": given, "count": 8});
+    assert_eq!(done.unwrap(), json!({"returned": returned}));
+    // An expression is a script, with values or not.
+    let done = server.call("script", json!({"script": "... + 1", "values": [1]}));
+    assert_eq!(done.unwrap()["returned"], 2);
+    for none in [
+        json!({"script": "select('#', ...)"}),
+        json!({"script": "return select('#', ...)", "values": []}),
+    ] {
+        assert_eq!(server.call("script", none).unwrap()["returned"], 0);
+    }
+    for other in [json!(true), json!(null), json!([1]), json!({"a": 1})] {
+        let call = json!({"script": "write_memory(0x70000, 'a')", "values": ["x", other]});
+        let refused = server.call("script", call).unwrap_err();
+        let why = "values: number 2 is no number and no text\nThe machine is frozen.";
+        assert_eq!(refused, why);
+    }
+    let read = json!({"address": "0x70000", "length": 1});
+    assert_eq!(server.call("read_memory", read).unwrap()["bytes"], "00");
+    // More than a call of Lua takes.
+    let many = vec![1; 2_000_000];
+    let refused = server.call("script", json!({"script": "return 1", "values": many}));
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.contains("stack") || refused.contains("memory"),
+        "{refused}"
+    );
+    assert!(refused.ends_with("The machine is frozen."), "{refused}");
+}
+
+#[test]
+fn the_command_gives_what_follows_its_script_as_texts() {
+    let hatari = False::sound();
+    let given = ["400", "0x4ba", "--window", "", "run"];
+    let raw = command(&hatari, "return {...}", &[]).args(given).output();
+    let raw: Value = serde_json::from_slice(&raw.unwrap().stdout).unwrap();
+    assert_eq!(raw, json!(given));
+
+    let text = "local a, b = ... return {tonumber(a) + 1, tonumber(b)}";
+    let done = command(&hatari, text, &[]).args(["400", "2.5"]).output();
+    let by_command: Value = serde_json::from_slice(&done.unwrap().stdout).unwrap();
+    assert_eq!(by_command, json!([401, 2.5]));
+    let mut server = frozen(&hatari);
+    let call = json!({"file": hatari.path("scenario.lua"), "values": [400, 2.5]});
+    assert_eq!(server.call("script", call).unwrap()["returned"], by_command);
+
+    let bad = OsStr::from_bytes(b"\xe9");
+    let done = command(&hatari, text, &[]).arg(bad).output().unwrap();
+    assert_eq!(done.status.code(), Some(1));
+    assert!(
+        String::from_utf8(done.stderr)
+            .unwrap()
+            .contains(": not UTF-8\nusage: ")
+    );
 }

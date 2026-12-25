@@ -99,8 +99,15 @@ pub fn text(file: &Path) -> Result<String, String> {
 pub async fn run(
     session: &mut Option<Hatari>,
     text: &str,
+    values: &[Value],
     cancelled: &CancellationToken,
 ) -> Result<Value, String> {
+    for (n, value) in values.iter().enumerate() {
+        if !value.is_number() && !value.is_string() {
+            let n = n + 1;
+            return Err(format!("values: number {n} is no number and no text"));
+        }
+    }
     up(session).await?;
     let (held, fast) = {
         let hatari = session.as_ref().unwrap();
@@ -120,7 +127,7 @@ pub async fn run(
     let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
     let done = async {
         let (mut calls, mut used) = (0, Used::default());
-        let mut answer = json!(text);
+        let mut answer = json!([text, values]);
         loop {
             let line = format!("{answer}\n");
             let line = tokio::select! {
@@ -325,8 +332,8 @@ pub fn process() -> ! {
         }
         end(Err("the script takes too long".into()))
     });
-    let text = read::<String>();
-    end(evaluate(&text).map_err(|why| reason(&why)))
+    let (text, values) = read::<(String, Vec<Value>)>();
+    end(evaluate(&text, &values).map_err(|why| reason(&why)))
 }
 
 /// The processor time this process has used. Waiting for the machine takes none.
@@ -384,7 +391,7 @@ fn reason(why: &Error) -> String {
     }
 }
 
-fn evaluate(text: &str) -> mlua::Result<Value> {
+fn evaluate(text: &str, values: &[Value]) -> mlua::Result<Value> {
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::STRING | StdLib::TABLE,
         LuaOptions::default(),
@@ -613,11 +620,22 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
         }
         Ok(VmState::Continue)
     })?;
-    let returned: MultiValue = lua
-        .load(text)
-        .set_name("=script")
-        .set_mode(ChunkMode::Text)
-        .eval()?;
+    let load = |text: &str| {
+        lua.load(text)
+            .set_name("=script")
+            .set_mode(ChunkMode::Text)
+            .into_function()
+    };
+    // An expression is a script too, as in Lua's own prompt.
+    let script = load(&format!("return {text}")).or_else(|_| load(text))?;
+    let values = values.iter().map(|value| match (value, value.as_i64()) {
+        (_, Some(n)) => Ok(LuaValue::Integer(n)),
+        (Value::String(text), _) => text.as_str().into_lua(&lua),
+        // As Lua reads an integer that is too long for it.
+        _ => value.as_f64().into_lua(&lua),
+    });
+    let values = values.collect::<mlua::Result<MultiValue>>()?;
+    let returned: MultiValue = script.call(values)?;
     let mut returned = returned.into_iter();
     let value = returned.next().unwrap_or(LuaValue::Nil);
     if returned.next().is_some() {

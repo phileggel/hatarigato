@@ -892,26 +892,27 @@ fn a_kept_script_gives_the_same_by_the_command_as_by_the_tool() {
     server.call("freeze", json!({})).unwrap();
     server.call("run_until", json!({"frames": 200})).unwrap();
     server.call("save_state", json!({"file": state})).unwrap();
-    let text = format!(
-        r#"load_state("{}")
-        local seen = {{}}
-        for i = 1, 20 do
+    let text = r#"
+        local state, changes = ...
+        load_state(state)
+        local seen = {}
+        for i = 1, tonumber(changes) do
             assert(run_until("($4ba).l ! ($4ba).l", 50))
             seen[i] = registers()
             seen[i].ticks = string.unpack(">I4", read_memory(0x4ba, 4))
         end
-        return seen"#,
-        state.display()
-    );
+        return seen"#;
     // The machine that the command starts is running.
     fs::write(&file, format!("freeze() {text}")).unwrap();
     server.call("resume", json!({})).unwrap();
-    let by_tool = server.call("script", json!({"file": file})).unwrap();
+    let by_tool = server
+        .call("script", json!({"file": file, "values": [state, 20]}))
+        .unwrap();
     let ticks = |n: usize| by_tool["returned"][n]["ticks"].as_u64().unwrap();
     assert!(ticks(19) > ticks(0));
     let mut command = Command::new(env!("CARGO_BIN_EXE_hatarigato"));
     command.args(["run", "--tos", &tos(), "--window", "false"]);
-    let done = command.arg(&file).output().unwrap();
+    let done = command.arg(&file).arg(&state).arg("20").output().unwrap();
     assert!(done.status.success(), "{done:?}");
     let by_command: Value = serde_json::from_slice(&done.stdout).unwrap();
     assert_eq!(by_command, by_tool["returned"]);
