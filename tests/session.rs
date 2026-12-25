@@ -681,7 +681,7 @@ registers() {
     for n in 0 1 2 3 4 5 6 7; do
         eval "echo D$n \${d$n:-00000000} A$n \${a$n:-00000000}"
     done
-    echo "SR=${sr:-2300}"
+    echo "SR=${sr:-2300} STP=0"
 }
 debugger() {
     while read -r word what; do
@@ -719,7 +719,8 @@ fn registers_are_written_only_while_frozen_and_none_when_one_is_refused() {
     for (name, value, why) in [
         ("pc", "0x70001", "0x00070001 is odd"),
         ("pc", "0x800000", "is not all in"),
-        ("sr", "0x12700", "sr has 16 bits"),
+        ("sr", "0x12700", "sr has no bit for all of 0x00012700"),
+        ("sr", "0x3300", "sr has no bit for all of 0x00003300"),
         ("d1", "0x100000000", "d1: \"0x100000000\" is no value"),
         ("d1", "12", "d1: \"12\" is no value"),
         ("d8", "0x0", "\"d8\" is no register"),
@@ -755,7 +756,7 @@ fn a_register_that_did_not_take_its_value_is_named() {
         let refused = server.call("write_registers", json!({"values": {name: value}}));
         assert_eq!(
             refused.unwrap_err(),
-            format!("the write did not land: {why}")
+            format!("the write did not land: {why}. The others were written.")
         );
         server.call("registers", json!({})).unwrap();
     }

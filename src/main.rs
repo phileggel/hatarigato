@@ -1086,7 +1086,9 @@ impl Hatarigato {
 
     /// Write registers of the frozen machine, `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, and
     /// answer all of them as they are then. `sr` is written first: with it, `a7` is the stack
-    /// pointer of the mode that `sr` sets. The others keep their values.
+    /// pointer of the mode that `sr` sets. The others keep their values. The processor takes the
+    /// code at `pc` as `pc` is written: put the code there before. A processor that waits in a
+    /// `STOP` instruction is given no `pc`.
     #[tool]
     async fn write_registers(
         &self,

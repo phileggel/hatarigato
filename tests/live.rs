@@ -748,11 +748,11 @@ fn a_script_calls_a_routine_with_the_registers_it_chose() {
     let mut server = started(json!({"tos": tos(), "window": false}));
     server.call("freeze", json!({})).unwrap();
     let script = r#"
+        -- As it starts, the ROM waits in a STOP now and then.
+        run_until(300)
         -- add.l d1,d0; rts, and where it returns to: bra.s to itself.
         write_memory(0x70000, "\xd0\x81\x4e\x75")
         write_memory(0x70010, "\x60\xfe")
-        -- stop #$2700, which nothing ends.
-        write_memory(0x70020, "\x4e\x72\x27\x00")
         local function routine(x, y, mode)
             write_memory(0x60000, string.pack(">I4", 0x70010))
             write_registers({d0 = x, d1 = y, a7 = 0x60000, sr = mode, pc = 0x70000})
@@ -765,16 +765,13 @@ fn a_script_calls_a_routine_with_the_registers_it_chose() {
         -- The stack of the other mode is where it was left.
         write_registers({sr = 0x2700})
         local other = registers().a7
-        -- From a processor that waits for ever.
-        write_registers({pc = 0x70020})
-        run_until(2)
-        return {first, again, other, routine(4, 5, 0x2700)}
+        return {first, again, other}
     "#;
     let told = server.call("script", json!({"script": script})).unwrap();
     let after = 0x60004;
     assert_eq!(
         told["returned"],
-        json!([[5, after, 0x27], [1, after, 0x07], after, [9, after, 0x27]])
+        json!([[5, after, 0x27], [1, after, 0x07], after])
     );
     // One register is written, and the others are as they were.
     let before = server.call("registers", json!({})).unwrap();
@@ -784,4 +781,22 @@ fn a_script_calls_a_routine_with_the_registers_it_chose() {
     assert_eq!(now["a"][3], "0xdeadbeef");
     now["a"][3] = before["a"][3].clone();
     assert_eq!(now, before);
+
+    // Hatari would take four bytes too many off a processor that waits in a STOP, at its next
+    // interrupt: here stop #$2700, then a loop.
+    let script = r#"
+        write_memory(0x70020, "\x4e\x72\x27\x00\x60\xfe")
+        write_registers({pc = 0x70020})
+        run_until(2)"#;
+    server.call("script", json!({"script": script})).unwrap();
+    let values = json!({"values": {"d0": "0x99", "pc": "0x70000"}});
+    let refused = server.call("write_registers", values.clone()).unwrap_err();
+    assert!(refused.contains("waits in a STOP"), "{refused}");
+    assert_ne!(
+        server.call("registers", json!({})).unwrap()["d"][0],
+        "0x00000099"
+    );
+    let script = r#"write_registers({sr = 0x2300}) assert(run_until("pc = $70024", 2))"#;
+    server.call("script", json!({"script": script})).unwrap();
+    server.call("write_registers", values).unwrap();
 }

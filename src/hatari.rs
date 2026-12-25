@@ -666,11 +666,16 @@ impl Hatari {
         if values.is_empty() {
             return Err("no register is given".into());
         }
+        // The bits of SR that a 68000 has, and those that the 68030 adds.
+        let bits = match self.machine {
+            Machine::Tt | Machine::Falcon => 0xf71f,
+            _ => 0xa71f,
+        };
         for (name, &value) in values {
             match name.as_bytes() {
                 [b'a' | b'd', b'0'..=b'7'] => {}
-                b"sr" if value > 0xffff => {
-                    return Err(format!("sr has 16 bits: it cannot hold 0x{value:08x}"));
+                b"sr" if value & !bits != 0 => {
+                    return Err(format!("sr has no bit for all of 0x{value:08x}"));
                 }
                 b"sr" => {}
                 b"pc" if value % 2 == 1 => {
@@ -687,11 +692,20 @@ impl Hatari {
         Ok(())
     }
 
-    /// Write registers of the frozen machine, which `takes` them, and read them all back.
+    /// Write registers of the frozen machine, which `takes` them, and read them all back. A
+    /// processor in a STOP is given no PC: Hatari would go on counting it as stopped, and its next
+    /// interrupt would come back four bytes too far.
     pub async fn write_registers(
         &mut self,
         values: &BTreeMap<String, u32>,
     ) -> Result<Registers, String> {
+        if values.contains_key("pc") && !self.ask("r").await?.contains("STP=0") {
+            return Err(
+                "the processor waits in a STOP instruction, which only an interrupt ends: \
+                        its pc cannot be written, and nothing was"
+                    .into(),
+            );
+        }
         // First SR: it says which stack pointer A7 is. PC comes last, by its name.
         let (first, rest): (Vec<_>, Vec<_>) = values.iter().partition(|(name, _)| *name == "sr");
         for (name, value) in first.into_iter().chain(rest) {
@@ -714,7 +728,8 @@ impl Hatari {
             };
             if *now != new {
                 return Err(format!(
-                    "the write did not land: {name} holds {now}, and not {new}"
+                    "the write did not land: {name} holds {now}, and not {new}. \
+                     The others were written."
                 ));
             }
         }
