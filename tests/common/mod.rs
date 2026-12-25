@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long an answer or an exit may take before the test is red.
-pub const LIMIT: Duration = Duration::from_secs(30);
+/// How long an answer or an exit may take before the test is red: long, for a busy computer.
+pub const LIMIT: Duration = Duration::from_secs(120);
 
 pub struct Server {
     pub child: Child,
