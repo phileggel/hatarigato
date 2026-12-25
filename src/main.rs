@@ -25,7 +25,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use hatari::{Ended, Hardware, Hatari, Machine, Registers, Settings, free, keep};
+use hatari::{Ended, Folder, Hardware, Hatari, Machine, Registers, Settings, free, keep};
 
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
@@ -183,6 +183,34 @@ struct CaptureRequest {
 struct Kept {
     file: PathBuf,
     state: State,
+}
+
+/// The most frames captured in one call: half a minute, and fifty megabytes at worst.
+const CAPTURED: u16 = 1500;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FramesRequest {
+    /// Path of the folder: a new one, or an empty one.
+    folder: PathBuf,
+    /// How many frames of the machine, 1 to 1500. An ST shows 50 a second, 60 in some modes.
+    frames: u16,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Pictures {
+    pictures: Vec<Shown>,
+    state: State,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Shown {
+    /// Its name in the folder.
+    file: String,
+    /// The frame it starts at. The first whole one is 1.
+    first: u16,
+    /// How many frames it lasts, among those that were asked.
+    frames: u16,
 }
 
 /// The longest move of the mouse, in pixels: two seconds of it.
@@ -453,6 +481,45 @@ impl Hatarigato {
         Ok(Json(Pressed {
             scancode: format!("{scancode:#04x}"),
             state: State::Running,
+        }))
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and keep each
+    /// picture its low-resolution screen shows as an exact PNG in a folder. One that stays is
+    /// kept once, with how long it lasts; a change of palette makes a new one. The colours are
+    /// those at the end of a frame: a change of them down the screen is not seen. Leaves the
+    /// machine frozen, also when cancelled, and then keeps nothing.
+    #[tool]
+    async fn capture_frames(
+        &self,
+        Parameters(request): Parameters<FramesRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Pictures>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        if !(1..=CAPTURED).contains(&request.frames) {
+            return Err(format!("frames: 1 to {CAPTURED} are captured"));
+        }
+        let mut folder = Folder::new(&request.folder)?;
+        let hatari = session.as_mut().unwrap();
+        let done = tokio::select! {
+            done = hatari.capture_frames(request.frames) => done,
+            () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
+        };
+        let shown = over(&mut session, done)?;
+        let name = |first: u16| format!("{first:04}.png");
+        for one in &shown {
+            folder.keep(&name(one.first), &one.png)?;
+        }
+        folder.done();
+        let pictures = shown.iter().map(|one| Shown {
+            file: name(one.first),
+            first: one.first,
+            frames: one.frames,
+        });
+        Ok(Json(Pictures {
+            pictures: pictures.collect(),
+            state: State::Frozen,
         }))
     }
 
