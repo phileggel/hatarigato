@@ -362,6 +362,7 @@ enum Button {
 #[serde(rename_all = "lowercase")]
 enum Action {
     Click,
+    Double,
     Press,
     Release,
 }
@@ -483,6 +484,10 @@ async fn mouse_button(hatari: &mut Hatari, button: &Button, action: &Action) -> 
         Button::Right => hatari::RIGHT,
     };
     match action {
+        Action::Double if button != hatari::LEFT => {
+            Err("only the left button is clicked twice".into())
+        }
+        Action::Double => hatari.double_click().await,
         Action::Click => hatari.click(button).await,
         Action::Press => hatari.press_button(button, true).await,
         Action::Release => hatari.press_button(button, false).await,
@@ -916,7 +921,9 @@ impl Hatarigato {
     }
 
     /// Click a button of the running machine's mouse, or press it and leave it down for a drag,
-    /// or release it, and check that the machine was told. The session needs its window.
+    /// or release it, and check that the machine was told. The session needs its window. To
+    /// double click, as to open an icon, `double` clicks the left button twice in the time that
+    /// the desktop gives for it: two calls of `click` are often too far apart.
     #[tool]
     async fn mouse_button(
         &self,
