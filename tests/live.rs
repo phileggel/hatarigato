@@ -801,3 +801,83 @@ fn a_script_calls_a_routine_with_the_registers_it_chose() {
     }
     write(&mut server, "d1", "0x1").unwrap();
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn each_change_of_a_value_is_kept_with_the_instruction_that_wrote_it() {
+    let held = tempfile::tempdir().unwrap();
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    fs::write(held.path().join("names"), "0 T main\n6 T second\n").unwrap();
+    // It adds 1 twice to the word at $60000, writes that word over itself, and waits for some
+    // 100000 cycles. A frame has 160256.
+    let text = format!(
+        r#"local here = "{}/"
+        run_until(300)
+        write_memory(0x70000, "\x52\x79\0\x06\0\0\x52\x79\0\x06\0\0")
+        write_memory(0x7000c, "\x33\xf9\0\x06\0\0\0\x06\0\0\x30\x3c\x27\x10\x51\xc8\xff\xfe\x60\xe0")
+        write_memory(0x60000, "\0\xf8\0\0")
+        write_registers({{sr = 0x2700, pc = 0x70000}})
+        save_state(here .. "a.sav")
+        local kept = {{}}
+        for size = 1, 4 do if size ~= 3 then
+            load_state(here .. "a.sav")
+            kept[#kept + 1] = capture_changes(here .. size, 0x60000, size, 5)
+        end end
+        load_state(here .. "a.sav")
+        load_symbols(here .. "names", 0x70000)
+        capture_changes(here .. "named", 0x60000, 2, 5)
+        return {{kept, run_until("pc = $70000", 3), registers().pc}}"#,
+        held.path().display()
+    );
+    let done = server.call("script", json!({"script": text})).unwrap();
+    let kept = |name: &str| fs::read_to_string(held.path().join(name)).unwrap();
+    let count = |name: &str| kept(name).lines().count();
+    let counts = json!([count("1"), count("2"), count("4")]);
+    assert_eq!(done["returned"], json!([counts, true, 0x70000]));
+    // Which instruction wrote, and the values, one after the other.
+    let words = kept("2");
+    let mut last = None;
+    for line in words.lines() {
+        let told: Vec<&str> = line.split(' ').collect();
+        let number = |n: usize| u32::from_str_radix(&told[n][2..], 16).unwrap();
+        let (by, before, after) = (number(1), number(2), number(3));
+        assert_eq!(after, before + 1, "{words}");
+        assert_eq!(
+            by,
+            if before % 2 == 0 { 0x70000 } else { 0x70006 },
+            "{words}"
+        );
+        assert!(last.is_none_or(|last| last == before), "{words}");
+        last = Some(after);
+    }
+    for frame in 1..=5 {
+        let mark = format!("{frame} ");
+        assert!(words.lines().filter(|line| line.starts_with(&mark)).count() >= 2);
+    }
+    // The long holds the word, and its first byte changes once, from 0x00ff to 0x0100.
+    let long: String = kept("4")
+        .lines()
+        .map(|line| {
+            let (rest, after) = line.rsplit_once(' ').unwrap();
+            let (rest, before) = rest.rsplit_once(' ').unwrap();
+            let word = |long: &str| long.strip_suffix("0000").unwrap().to_string();
+            format!("{rest} {} {}\n", word(before), word(after))
+        })
+        .collect();
+    assert_eq!(long, words);
+    let byte = kept("1");
+    assert!(byte.ends_with(" 0x00070006 0x00 0x01\n"), "{byte}");
+    assert_eq!(byte.lines().count(), 1);
+    let named = words
+        .replace("0x00070000 ", "main ")
+        .replace("0x00070006 ", "second ");
+    let moved: String = kept("named")
+        .lines()
+        .map(|line| {
+            let told: Vec<&str> = line.split(' ').collect();
+            format!("{} {} {} {}\n", told[0], told[4], told[2], told[3])
+        })
+        .collect();
+    assert_eq!(moved, named);
+}

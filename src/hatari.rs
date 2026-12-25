@@ -65,8 +65,9 @@ pub enum Machine {
 /// What Hatari writes when a breakpoint opens its debugger.
 const MATCHED: &str = "CPU breakpoint condition(s) matched";
 
-/// What it writes when it takes a breakpoint.
+/// What it writes when it takes a breakpoint, and a quiet one that tells each change of a value.
 const TAKEN: &str = "condition(s) added:";
+const TRACKED: &str = "-> Track value changes";
 
 /// What it writes, traced, for each value that a register of the sound chip takes.
 const WRITTEN: &str = "ym write data reg=";
@@ -535,6 +536,16 @@ impl Hatari {
     /// Let the frozen machine run until a condition is met, or for so many frames, and say
     /// whether it was met. The machine is frozen again, and no breakpoint is left.
     pub async fn run_until(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
+        self.run_told(condition, frames, None).await
+    }
+
+    /// Run as `run_until` does, with one more breakpoint, which tells and does not stop.
+    async fn run_told(
+        &mut self,
+        condition: &str,
+        frames: u16,
+        teller: Option<&str>,
+    ) -> Result<bool, String> {
         // A colon opens an option of the breakpoint, and a line is one command.
         if let Some(held) = condition.chars().find(|c| *c == ':' || c.is_control()) {
             return Err(format!("the condition holds {held:?}, which none can"));
@@ -542,7 +553,7 @@ impl Hatari {
         if frames == 0 {
             return Err("frames: 0 leaves the machine no time to run".into());
         }
-        let done = self.run(condition, frames).await;
+        let done = self.run(condition, frames, teller).await;
         // One that failed may have lost Hatari, and has said so.
         if self.frozen && !self.ended() {
             self.ask("b all").await?;
@@ -560,7 +571,12 @@ impl Hatari {
         Ok(now)
     }
 
-    async fn run(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
+    async fn run(
+        &mut self,
+        condition: &str,
+        frames: u16,
+        teller: Option<&str>,
+    ) -> Result<bool, String> {
         // Hatari only leaves out its wait between two frames: the machine is the same.
         self.ask(speed(true)).await?;
         // The breakpoints are numbered from 1, once none is left.
@@ -581,10 +597,11 @@ impl Hatari {
         let now = self.frame().await?;
         let last = now + u64::from(frames) - 1;
         // A reset of the machine, from the window, sets its frame counter back.
-        for bound in [format!("VBL > {last}"), format!("VBL < {now}")] {
-            let told = self.ask(&format!("b {bound} :once")).await?;
-            if !told.contains(TAKEN) {
-                let why = format!("Hatari refuses the limit:\n{told}");
+        let bounds = [format!("VBL > {last} :once"), format!("VBL < {now} :once")];
+        for bound in bounds.iter().map(String::as_str).chain(teller) {
+            let told = self.ask(&format!("b {bound}")).await?;
+            if !told.contains(TAKEN) && !told.contains(TRACKED) {
+                let why = format!("Hatari refuses {bound:?}:\n{told}");
                 return Err(self.lost(&why).await);
             }
         }
@@ -635,14 +652,15 @@ impl Hatari {
         Ok(matched(1))
     }
 
-    /// Freeze a machine left in the middle of a run, and leave it no breakpoint, no trace and
-    /// no profile.
+    /// Freeze a machine left in the middle of a run, and leave it no breakpoint, no trace, no
+    /// profile and no history.
     pub async fn halt(&mut self) -> Result<(), String> {
         if !self.frozen {
             self.freeze().await?;
         }
         self.trace(None).await?;
         self.ask("profile off").await?;
+        self.ask("history off").await?;
         self.name_again().await?;
         self.ask("b all").await.map(drop)
     }
@@ -951,6 +969,88 @@ impl Hatari {
             fits(&calls, frame)?;
         }
         Ok(calls)
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and give each change
+    /// of a value of 1, 2 or 4 bytes as a line: the frame, the address of the instruction that ran
+    /// just before, the value before and after, and the last name at or before that address.
+    pub async fn capture_changes(
+        &mut self,
+        address: u32,
+        size: usize,
+        frames: u16,
+    ) -> Result<String, String> {
+        let width = match size {
+            1 => "b",
+            2 => "w",
+            4 => "l",
+            _ => return Err(format!("the size is 1, 2 or 4 bytes, and not {size}")),
+        };
+        if size > 1 && address % 2 == 1 {
+            return Err(format!("0x{address:08x} is odd: a value there has 1 byte"));
+        }
+        self.holds(address, size, true)?;
+        // What Hatari does at each change: tell the last instruction of its history, which the
+        // next one has not joined yet.
+        fs::write(self.folder.path().join("changed"), "history 1\n")
+            .map_err(|why| format!("nothing was asked: {why}"))?;
+        let value = format!("( ${address:x} ).{width}");
+        let teller = format!("{value} ! {value} :trace :quiet :noinit :file changed");
+        self.next_frame().await?;
+        self.ask("history cpu").await?;
+        let done = self.changes(address, size, frames, &teller).await;
+        // One that failed may have lost Hatari, and has said so.
+        if self.frozen && !self.ended() {
+            self.ask("history off").await?;
+        }
+        done
+    }
+
+    async fn changes(
+        &mut self,
+        address: u32,
+        size: usize,
+        frames: u16,
+        teller: &str,
+    ) -> Result<String, String> {
+        let mut changes = String::new();
+        let mut value = self.long(address, size).await?;
+        for frame in 1..=frames {
+            let from = self.output.end();
+            self.run_told(NEVER, 1, Some(teller)).await?;
+            let told = self.output.whole(from).ok_or_else(|| {
+                format!("frame {frame} has more changes of the value than can be followed")
+            })?;
+            let told = changed(&told, address)
+                .ok_or_else(|| format!("the changes in frame {frame} cannot be read"))?;
+            for (after, by) in told {
+                let width = 2 + 2 * size;
+                changes += &format!("{frame} 0x{by:08x} {value:#0width$x} {after:#0width$x}");
+                if let Some((at, name)) = self.symbols.range(..=by).next_back() {
+                    changes += &match by - at {
+                        0 => format!(" {name}"),
+                        past => format!(" {name}+0x{past:x}"),
+                    };
+                }
+                changes.push('\n');
+                value = after;
+            }
+            let held = self.long(address, size).await?;
+            if held != value {
+                return Err(format!(
+                    "a change in frame {frame} was not told: the value is 0x{held:x}, and not \
+                     0x{value:x}"
+                ));
+            }
+            fits(&changes, frame)?;
+        }
+        Ok(changes)
+    }
+
+    /// A value of 4 bytes at most in the memory.
+    async fn long(&mut self, address: u32, size: usize) -> Result<u32, String> {
+        let bytes = self.read_memory(address, size).await?;
+        Ok(bytes.iter().fold(0, |all, one| all << 8 | u32::from(*one)))
     }
 
     /// The name of the routine that the frozen machine is at the start of.
@@ -1907,6 +2007,26 @@ fn fits(list: &str, frame: u16) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Each change that Hatari told of the value at an address: the value, on a line of its own, then
+/// the instruction, whose line starts with its address. None when one is not whole.
+fn changed(told: &str, address: u32) -> Option<Vec<(u32, u32)>> {
+    let sign = format!("  ${address:x} = $");
+    let mut lines = told.lines();
+    let mut changes = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some(value) = line.strip_prefix(&sign) else {
+            continue;
+        };
+        // With symbols, the name of an address is on a line before it.
+        let by = lines.by_ref().take(2).find_map(|line| {
+            let (at, _) = line.split_once(' ')?;
+            (at.len() == 8).then(|| u32::from_str_radix(at, 16).ok())?
+        })?;
+        changes.push((u32::from_str_radix(value, 16).ok()?, by));
+    }
+    Some(changes)
 }
 
 /// The symbols of a file in the form of `nm`, a line each: the address, the type, the name.

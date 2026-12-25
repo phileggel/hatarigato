@@ -26,6 +26,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
         [
             "capture",
             "capture_calls",
+            "capture_changes",
             "capture_code",
             "capture_frames",
             "capture_sound",

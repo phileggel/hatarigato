@@ -26,8 +26,9 @@ use tokio::process::Command;
 
 use crate::hatari::Hatari;
 use crate::{
-    Action, Button, bytes, capture_calls, capture_code, capture_frames, capture_sound, expect, hex,
-    insert_floppy, mouse_button, move_mouse, over, press_key, run_until, up,
+    Action, Button, bytes, capture_calls, capture_changes, capture_code, capture_frames,
+    capture_sound, expect, hex, insert_floppy, mouse_button, move_mouse, over, press_key,
+    run_until, up,
 };
 
 /// The argument that makes this program the process of a script.
@@ -74,6 +75,7 @@ enum Said {
     CaptureCode(String, u32, usize, u16),
     LoadSymbols(String, [u32; 3]),
     CaptureCalls(String, u16),
+    CaptureChanges(String, u32, usize, u16),
     Returned(Value),
     Failed(String),
 }
@@ -204,6 +206,7 @@ async fn call_on(
             | Said::CaptureSound(..)
             | Said::CaptureCode(..)
             | Said::CaptureCalls(..)
+            | Said::CaptureChanges(..)
     ) {
         used.files += 1;
         if used.files > FILES {
@@ -218,7 +221,8 @@ async fn call_on(
         Said::CaptureFrames(_, most)
         | Said::CaptureSound(_, most)
         | Said::CaptureCode(.., most)
-        | Said::CaptureCalls(_, most) => u64::from(*most) + 1,
+        | Said::CaptureCalls(_, most)
+        | Said::CaptureChanges(.., most) => u64::from(*most) + 1,
         _ => 0,
     };
     if used.frames + most > FRAMES {
@@ -279,6 +283,10 @@ async fn call_on(
             }
             Said::CaptureCalls(file, frames) => {
                 json!(capture_calls(hatari, Path::new(&file), frames, context).await?)
+            }
+            Said::CaptureChanges(file, address, size, frames) => {
+                let file = Path::new(&file);
+                json!(capture_changes(hatari, file, address, size, frames, context).await?)
             }
             Said::Returned(_) | Said::Failed(_) => unreachable!("they end the script"),
         };
@@ -556,6 +564,13 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
     give(&lua, "capture_calls", |_, (file, frames)| {
         Ok(ask(Said::CaptureCalls(file, frames))?.as_u64())
     })?;
+    give(
+        &lua,
+        "capture_changes",
+        |_, (file, address, size, frames)| {
+            Ok(ask(Said::CaptureChanges(file, address, size, frames))?.as_u64())
+        },
+    )?;
 
     lua.set_memory_limit(MEMORY)?;
     let watched = HookTriggers::new()
