@@ -2,6 +2,7 @@
 //! it does, and which reaches the session through this one alone: one line of JSON for each
 //! call, one for its answer.
 
+use std::cmp;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::process::{Stdio, exit};
@@ -257,6 +258,8 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
     math.set("random", LuaValue::Nil)?;
     math.set("randomseed", LuaValue::Nil)?;
     give(&lua, "pairs", pairs)?;
+    let table: Table = globals.get("table")?;
+    table.set("sort", lua.create_function(sort)?)?;
     // Lua gives a table or a function as its address, which is another one in each process.
     let tostring: Function = globals.get("tostring")?;
     give(&lua, "tostring", move |_, value: LuaValue| {
@@ -465,6 +468,100 @@ fn pairs(lua: &Lua, table: Table) -> mlua::Result<Function> {
         }
         Ok((LuaValue::Nil, LuaValue::Nil))
     })
+}
+
+/// `table.sort`, where equal elements stay in their order: Lua's own takes its pivots from the
+/// clock and an address.
+fn sort(lua: &Lua, (table, less): (Table, Option<Function>)) -> mlua::Result<()> {
+    let length = table.raw_len();
+    // The elements stay in Lua, which counts their memory, and only their places are sorted.
+    let from = lua.create_table_with_capacity(length, 0)?;
+    for n in 1..=length {
+        from.raw_set(n, table.raw_get::<LuaValue>(n)?)?;
+    }
+    let less = |a: usize, b: usize| {
+        let (a, b): (LuaValue, LuaValue) = (from.raw_get(a)?, from.raw_get(b)?);
+        match &less {
+            Some(less) => less.call::<bool>((a, b)),
+            None => Ok(order(&a, &b)? == cmp::Ordering::Less),
+        }
+    };
+    // Lists of one, then of two, of four, are merged two by two.
+    let mut places: Vec<usize> = (1..=length).collect();
+    let mut size = 1;
+    while size < length {
+        let mut merged = Vec::with_capacity(length);
+        for both in places.chunks(2 * size) {
+            let (mut left, mut right) = both.split_at(size.min(both.len()));
+            while let ([a, ..], [b, ..]) = (left, right) {
+                if less(*b, *a)? {
+                    merged.push(*b);
+                    right = &right[1..];
+                } else {
+                    merged.push(*a);
+                    left = &left[1..];
+                }
+            }
+            merged.extend(left.iter().chain(right));
+        }
+        places = merged;
+        size *= 2;
+    }
+    for pair in places.windows(2) {
+        if less(pair[1], pair[0])? {
+            let why = "the comparison of a sort contradicts itself";
+            return Err(Error::runtime(why));
+        }
+    }
+    for (n, place) in places.into_iter().enumerate() {
+        table.raw_set(n + 1, from.raw_get::<LuaValue>(place)?)?;
+    }
+    Ok(())
+}
+
+/// The order of two values, as `<` has it.
+fn order(a: &LuaValue, b: &LuaValue) -> mlua::Result<cmp::Ordering> {
+    let order = match (a, b) {
+        (LuaValue::String(a), LuaValue::String(b)) => Some(a.as_bytes().cmp(&b.as_bytes())),
+        (LuaValue::Integer(a), LuaValue::Integer(b)) => Some(a.cmp(b)),
+        (LuaValue::Number(a), LuaValue::Number(b)) => a.partial_cmp(b),
+        (LuaValue::Integer(a), LuaValue::Number(b)) => against(*a, *b),
+        (LuaValue::Number(a), LuaValue::Integer(b)) => against(*b, *a).map(cmp::Ordering::reverse),
+        _ => {
+            let kind = |value: &LuaValue| match value {
+                LuaValue::Integer(_) => "number",
+                other => other.type_name(),
+            };
+            let (a, b) = (kind(a), kind(b));
+            return Err(Error::runtime(if a == b {
+                format!("attempt to compare two {a} values")
+            } else {
+                format!("attempt to compare {a} with {b}")
+            }));
+        }
+    };
+    order.ok_or_else(|| Error::runtime("a value that is not a number has no order"))
+}
+
+/// An integer against a number, with nothing rounded.
+fn against(integer: i64, number: f64) -> Option<cmp::Ordering> {
+    const END: f64 = 9_223_372_036_854_775_808.0;
+    if number.is_nan() {
+        None
+    } else if number >= END {
+        Some(cmp::Ordering::Less)
+    } else if number < -END {
+        Some(cmp::Ordering::Greater)
+    } else {
+        let whole = number.floor();
+        let above = number > whole;
+        let order = integer.cmp(&(whole as i64));
+        Some(order.then(if above {
+            cmp::Ordering::Less
+        } else {
+            cmp::Ordering::Equal
+        }))
+    }
 }
 
 /// Count what is returned, before it is made: a table that holds itself many times is small.
