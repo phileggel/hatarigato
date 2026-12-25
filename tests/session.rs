@@ -2544,7 +2544,24 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     let mut round = disk.clone();
     // The folder comes back to itself: cluster 5 says that 3 follows.
     round[512 + 7..512 + 9].copy_from_slice(&[0x3f, 0]);
+    // Or it goes on in a cluster that is free.
+    let mut lost = disk.clone();
+    lost[512 + 4..512 + 6].copy_from_slice(&[0x0f, 0]);
+    // The machine takes it that there are two tables, whatever is said of them.
+    let mut said = disk.clone();
+    said[16] = 1;
+    // Folders and tracks of far more bytes than there are.
+    let mut vast = disk.clone();
+    vast[13] = 255;
+    vast[512 + 4..512 + 6].copy_from_slice(&[0x3f, 0]);
+    let mut burst = common::floppy::packed(&disk)[..10].to_vec();
+    burst.extend([0xff, 0xfc]);
+    burst.extend([0xe5, 0, 0xff, 0xff].repeat(0x3fff));
     let images = [
+        ("lost.st", lost),
+        ("said.st", said),
+        ("vast.st", vast),
+        ("burst.msa", burst),
         ("disk.st", disk.clone()),
         ("disk.msa", common::floppy::packed(&disk)),
         ("round.st", round),
@@ -2555,6 +2572,7 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     for (name, bytes) in &images {
         fs::write(hatari.path(name), bytes).unwrap();
     }
+    let pid = server.child.id();
     let mut start = |floppy: Option<&str>, program: &str| {
         let mut request = hatari.request();
         request["program"] = json!(program);
@@ -2590,18 +2608,45 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
             (r"A:\LONGNAMES.PRG", "not a path of the floppy"),
             (r"A:\PRÖG.PRG", "not a path of the floppy"),
             ("", "not a path of the floppy"),
+            (
+                r"A:\PR@G.PRG",
+                "the desktop starts no name that holds @, { or }",
+            ),
+            (
+                r"A:\{X\PROG.PRG",
+                "the desktop starts no name that holds @, { or }",
+            ),
+            (
+                &format!("A:\\{}A.PRG", "FOLDER12\\".repeat(13)),
+                "longer than the 123 characters that the desktop takes",
+            ),
         ] {
             let refused = start(Some(floppy), asked).unwrap_err();
             let told = format!("program: {asked}: {why}");
             assert!(refused.starts_with(&told), "{refused}");
         }
     }
-    let refused = start(Some("round.st"), r"A:\GAMES\NONE.TOS").unwrap_err();
-    assert!(refused.ends_with("not on the floppy"), "{refused}");
-    for floppy in ["blank.st", "cut.msa", "none.st"] {
-        let refused = start(Some(floppy), r"A:\PROG.PRG").unwrap_err();
-        assert!(refused.contains("cannot be read"), "{refused}");
+    start(Some("said.st"), r"A:\GAMES\PLAY.TOS").unwrap();
+    // A folder that is not read whole does not say what is not in it.
+    for floppy in [
+        "round.st",
+        "lost.st",
+        "vast.st",
+        "burst.msa",
+        "blank.st",
+        "cut.msa",
+        "none.st",
+    ] {
+        let refused = start(Some(floppy), r"A:\GAMES\NONE.TOS").unwrap_err();
+        assert!(refused.contains("cannot be read"), "{floppy}: {refused}");
     }
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let most = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM"))
+        .unwrap();
+    let most: u64 = most.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(most < 100_000, "it took {most} KiB");
     let refused = start(None, r"A:\PROG.PRG").unwrap_err();
     assert_eq!(refused, "program: there is no floppy to start it from");
 

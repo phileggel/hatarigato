@@ -4,6 +4,9 @@ const SECTOR: usize = 512;
 /// One entry of a folder.
 const ENTRY: usize = 32;
 
+/// The longest path that both TOS 1.04 and EmuTOS were seen to start.
+const LONGEST: usize = 123;
+
 /// What the desktop runs when it is opened.
 const PROGRAMS: [&[u8]; 4] = [b"PRG", b"APP", b"TOS", b"TTP"];
 
@@ -15,6 +18,13 @@ pub fn program(image: &[u8], path: &str) -> Result<String, String> {
     };
     if !PROGRAMS.contains(&&names.last().unwrap()[8..]) {
         return refused("not a .PRG, .APP, .TOS or .TTP");
+    }
+    // Hatari gives the path to the desktop in a file, where these end it.
+    if path.contains(['@', '{', '}']) {
+        return refused("the desktop starts no name that holds @, { or }");
+    }
+    if path.len() > LONGEST {
+        return refused("longer than the 123 characters that the desktop takes");
     }
     match find(image, &names) {
         Some(true) => Ok(path.to_ascii_uppercase()),
@@ -55,13 +65,13 @@ fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
             sub(image, at, 2)?.try_into().ok()?,
         )))
     };
-    let (cluster, fats) = (usize::from(*image.get(13)?), usize::from(*image.get(16)?));
+    let cluster = usize::from(*image.get(13)?);
     let (reserved, entries, fat) = (word(14)?, word(17)?, word(22)?);
-    if word(11)? != SECTOR || cluster == 0 || fats == 0 || reserved == 0 || entries == 0 || fat == 0
-    {
+    if word(11)? != SECTOR || cluster == 0 || reserved == 0 || entries == 0 || fat == 0 {
         return None;
     }
-    let root = (reserved + fats * fat) * SECTOR;
+    // There are two tables for the machine, whatever the boot sector says of them.
+    let root = (reserved + 2 * fat) * SECTOR;
     let data = root + (entries * ENTRY).next_multiple_of(SECTOR);
     let mut folder = sub(image, root, entries * ENTRY)?.to_vec();
     for (n, name) in names.iter().enumerate() {
@@ -84,10 +94,10 @@ fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
         }
         let mut next = usize::from(u16::from_le_bytes([entry[26], entry[27]]));
         folder = Vec::new();
-        // A chain that is damaged can turn round: it is no longer than the table.
-        for _ in 0..fat * SECTOR {
-            if !(2..0xff0).contains(&next) {
-                break;
+        // The last cluster is followed by a mark. A chain that is damaged can turn round.
+        while next < 0xff8 {
+            if !(2..0xff0).contains(&next) || folder.len() > image.len() {
+                return None;
             }
             let size = cluster * SECTOR;
             folder.extend(sub(image, data + (next - 2) * size, size)?);
@@ -135,6 +145,9 @@ fn unpack(image: &[u8]) -> Option<Vec<u8>> {
                 );
             } else {
                 unpacked.push(byte);
+            }
+            if unpacked.len() > end {
+                return None;
             }
         }
         if unpacked.len() != end {
