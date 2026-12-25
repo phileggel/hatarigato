@@ -1,9 +1,9 @@
 ---
-name: next-issue
+name: run-entry
 description: Take one hatarigato issue from Queued to closed - pick it, build it, prove it, have it reviewed, merge it. Use when the owner says to take the next issue, or names one to do.
 ---
 
-# Next issue
+# Run one issue
 
 1. **Pick.** The issue the owner named, or the top of Queued:
    `gh project item-list 11 --owner phileggel --format json`. Read the whole

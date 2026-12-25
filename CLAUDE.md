@@ -78,7 +78,7 @@ GitHub issues, on the `hatarigato` board: **Inbox** waits for the owner, **Ready
 enter a batch once labelled and sized, **Queued** is the batch the owner approved and is
 taken from the top, then **In progress**, **In review** and **Done**. A feature or a bug
 says its *Done when*.
-Issues are public, whatever the board is. `/next-issue` takes one from Queued to closed,
+Issues are public, whatever the board is. `/run-entry` takes one from Queued to closed,
 and `/run-batch` takes them all and ends the batch.
 
 `README.md` changes only when the target does, never to report progress: what is built and

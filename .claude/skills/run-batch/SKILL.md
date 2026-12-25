@@ -1,11 +1,11 @@
 ---
 name: run-batch
-description: Run the batch the owner approved, every Queued issue of hatarigato through next-issue in order, then end it with its tag, its audit and a closing brief. Use only when the owner says to run or to do the batch.
+description: Run the batch the owner approved, every Queued issue of hatarigato through run-entry in order, then end it with its tag, its audit and a closing brief. Use only when the owner says to run or to do the batch.
 ---
 
 # Run the batch
 
-It chains what exists and decides nothing: an issue is `/next-issue`'s, the batch is the
+It chains what exists and decides nothing: an issue is `/run-entry`'s, the batch is the
 owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
 `~/.claude/plugins/installed_plugins.json`.
 
@@ -19,9 +19,9 @@ owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
    the yes.
 2. **Ask first.** Read every issue left and the code it names. What only the owner can
    answer is asked now, one question at a time, and each answer is recorded on its issue as
-   `/next-issue` says. After that, a question is asked only for what the reading could not
+   `/run-entry` says. After that, a question is asked only for what the reading could not
    show.
-3. **Run them.** `/next-issue` for each, in order; one that has a branch or a pull request
+3. **Run them.** `/run-entry` for each, in order; one that has a branch or a pull request
    goes on from there. No yes is asked between two issues: one line says what landed, and
    the next starts.
    - While one waits for `Quality`, the next is prepared in a worktree of its own, unless it
