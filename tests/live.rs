@@ -229,9 +229,8 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
     // The machine counts its own frames at $466.
     let mut frames = Vec::new();
     for _ in 0..3 {
-        let never = json!({"condition": "pc = 1", "frames": 50});
         assert_eq!(
-            server.call("run_until", never).unwrap(),
+            server.call("run_until", json!({"frames": 50})).unwrap(),
             json!({"state": "frozen", "met": false})
         );
         frames.push(long(&mut server, "0x466"));

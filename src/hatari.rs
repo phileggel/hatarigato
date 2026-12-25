@@ -112,6 +112,9 @@ const LONGEST: u32 = 10;
 /// The most characters a file of sounds or of calls holds: more than a million sounds.
 const LISTED: usize = 16 << 20;
 
+/// A condition that is never met: the processor is at no odd address.
+pub const NEVER: &str = "pc = 1";
+
 /// The longest name of a symbol.
 const NAME: usize = 128;
 
@@ -882,7 +885,7 @@ impl Hatari {
             self.ask("symbols free").await?;
         }
         self.ask("profile on").await?;
-        let mut done = self.run_until("pc = 1", frames).await.map(drop);
+        let mut done = self.run_until(NEVER, frames).await.map(drop);
         // One that failed may have lost Hatari, and has said so.
         if self.frozen && !self.ended() {
             self.ask("profile off").await?;
@@ -928,8 +931,7 @@ impl Hatari {
     }
 
     async fn next_frame(&mut self) -> Result<(), String> {
-        // An odd address, where the processor never is: the machine stops at the limit.
-        self.run_until("pc = 1", 1).await.map(drop)
+        self.run_until(NEVER, 1).await.map(drop)
     }
 
     /// Where the video memory is.

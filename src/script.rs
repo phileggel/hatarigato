@@ -57,7 +57,7 @@ enum Said {
     FastForward(bool),
     Registers,
     Hardware,
-    RunUntil(String, u16),
+    RunUntil(Option<String>, u16),
     ReadMemory(u32, usize),
     WriteMemory(u32, String),
     PressKey(u32),
@@ -233,7 +233,7 @@ async fn call_on(
             Said::Registers => json!(hatari.registers().await?),
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
-                json!(run_until(hatari, &condition, most, context).await?)
+                json!(run_until(hatari, condition.as_deref(), most, context).await?)
             }
             Said::ReadMemory(address, length) => {
                 hatari.holds(address, length, false)?;
@@ -431,7 +431,17 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
         };
         ask(Said::FastForward(on)).map(drop)
     })?;
-    give(&lua, "run_until", |_, (condition, frames)| {
+    give(&lua, "run_until", |lua, given: (LuaValue, LuaValue)| {
+        let (condition, frames) = match given {
+            // A condition that is nil may be one that was lost, by a name that is misspelt.
+            (LuaValue::Nil, _) => {
+                let why = "run_until takes a condition and frames, or only frames";
+                return Err(Error::runtime(why));
+            }
+            (frames, LuaValue::Nil) => (None, frames),
+            (condition, frames) => (Some(lua.unpack(condition)?), frames),
+        };
+        let frames = lua.unpack(frames)?;
         Ok(ask(Said::RunUntil(condition, frames))? == json!(true))
     })?;
     give(&lua, "read_memory", |lua, (address, length)| {
