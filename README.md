@@ -21,12 +21,49 @@ nothing.
 
 ## Tools
 
-| Group | Tools |
+The machine is running or frozen. It is frozen to be read, changed or run for a counted
+time, and running to be given a key or the mouse.
+
+### Session
+
+| Tool | What it does |
 |---|---|
-| Session | start, with a floppy image and one of its programs; change the floppy; stop; freeze; resume; run faster than real time, or not; a Lua script that does many of these calls in one |
-| Machine | read and write memory; registers; how the hardware is set, on an ST or a Mega ST; run to a breakpoint; press a key; move the mouse and press its buttons; keep each write to the sound chip, frame by frame; keep which code ran, and so which did not; load the names of a program's routines, and keep each start of one |
-| State | save; load |
-| Screen | an exact capture, rebuilt from video memory, or one of each picture that successive frames show, in low resolution on an ST or a Mega ST |
+| `start` | start an ST, a Mega ST, an STE, a Mega STE, a TT or a Falcon with a ROM image, a memory size, a floppy image and one of its programs, with its window or hidden |
+| `stop` | end the session |
+| `freeze`, `resume` | stop the machine between two instructions, and let it go on |
+| `fast_forward` | run some ten times faster than real time, or at the machine's own speed again |
+| `insert_floppy` | change the floppy; the image file is never changed |
+| `script` | make many of these calls in one, from a Lua script: [its functions and its limits](docs/lua.md) |
+
+### Machine
+
+| Tool | What it does |
+|---|---|
+| `run_until` | run to a condition, such as an address reached or a value in memory, or for a number of frames |
+| `read_memory`, `write_memory` | read the RAM or the ROM, to the answer or to a file; write the RAM |
+| `registers` | read the registers of the processor |
+| `hardware` | read how the video, the palette, the interrupts and the timers are set (ST and Mega ST) |
+| `press_key` | press a key |
+| `move_mouse` | move the mouse by so many pixels |
+| `point_mouse` | bring a program's pointer to a position, read where the program keeps it |
+| `mouse_button` | click, double click, press or release a button |
+
+### What a program does over a number of frames
+
+| Tool | What it does |
+|---|---|
+| `capture_code` | keep which code ran in a part of the memory, and so which did not (not on a TT or a Falcon) |
+| `load_symbols` | load the names of a program's routines, for `run_until` and `capture_calls` |
+| `capture_calls` | keep each start of a named routine, frame by frame |
+| `capture_sound` | keep each write to the sound chip, frame by frame |
+| `capture_frames` | keep each picture that the screen shows, and how long it lasts (low resolution, ST and Mega ST) |
+
+### State and screen
+
+| Tool | What it does |
+|---|---|
+| `save_state`, `load_state` | keep the whole machine in a file, floppy included, and go back to it, in a later session too |
+| `capture` | keep the screen as an exact PNG, rebuilt from the video memory (low resolution, ST and Mega ST) |
 
 It knows Hatari and the Atari ST, and no game.
 

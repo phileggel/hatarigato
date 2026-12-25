@@ -1,0 +1,85 @@
+# Lua scripts
+
+The `script` tool runs a Lua 5.4 script on the open session, in one call. The script does
+what the other tools do, with loops and conditions, and the answer is the one value it returns:
+a number, a text, a list, or a table with names for keys.
+
+```lua
+-- How many frames until a counter in memory changes, 500 at most.
+freeze()
+local before = read_memory(0x4ba, 4)
+for frame = 1, 500 do
+    run_until(1)
+    if read_memory(0x4ba, 4) ~= before then
+        return {frame = frame, pc = registers().pc}
+    end
+end
+return "it does not change"
+```
+
+`start` and `stop` are not there: a script works on a session that is already open.
+
+## The machine
+
+A function that returns nothing gives no value here. An address is a number, such as
+`0xff8240`, and so is a scancode.
+
+| Function | Returns |
+|---|---|
+| `freeze()`, `resume()` | |
+| `fast_forward(on)`, with `true` or `false` | |
+| `run_until(condition, frames)` | `true` when the condition was met, `false` at the limit |
+| `run_until(frames)` | `false` |
+| `read_memory(address, length)` | the bytes, as a string for `string.unpack` |
+| `write_memory(address, bytes)`, with a string, as `string.pack` makes it | |
+| `registers()` | a table: `d0` to `d7`, `a0` to `a7`, `pc`, `sr` |
+| `hardware()` | a table: each value by its address |
+| `press_key(scancode)` | |
+| `move_mouse(x, y)` | |
+| `point_mouse(x, y, x_address, y_address)` | |
+| `mouse_button(button, action)`, with `"left"` or `"right"`, then `"click"`, `"double"`, `"press"` or `"release"` | |
+| `insert_floppy(file)` | |
+| `save_state(file)`, `load_state(file)` | |
+| `capture(file)` | |
+| `capture_frames(folder, frames)` | the list of the pictures, each with `file`, `first` and `frames` |
+| `capture_sound(file, frames)` | how many writes were kept |
+| `capture_code(file, address, length, frames)` | how many ranges were kept |
+| `load_symbols(file, text, data, bss)`, where the last three can be left out | how many names were loaded |
+| `capture_calls(file, frames)` | how many starts were kept |
+
+Each needs the machine frozen or running as its tool does: a script that finds it running
+calls `freeze()` before it reads.
+
+## The language
+
+The libraries `string`, `table` and `math` are there, and `assert`, `error`, `ipairs`,
+`pairs`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `tonumber`, `tostring` and
+`type`.
+
+What is not there would let a script reach something else than the machine, go on after a
+refusal, or differ from one run to the next: `math.random`, `print`, `pcall`,
+`setmetatable`, `next`, `load`, `require`, and the libraries `io`, `os` and `debug`. A table
+or a function has no text: `tostring` refuses it.
+
+## When it stops
+
+The first call that is refused ends the script, with the reason and the line. So does a
+limit:
+
+| What | At most |
+|---|---|
+| Frames of the machine | 65535 |
+| Calls | 10000, of which 1000 for the keys and the mouse and 100 that write a file |
+| Memory | 64 MiB |
+| Time of the script itself, without that of the machine | 10 seconds of the processor |
+| What it returns | 1 MiB |
+
+What it did to the machine stays, and so do the files it wrote. A script that is cancelled
+releases the buttons it left down, and gives the machine back the speed there was.
+
+## To get the same result again
+
+Start from a saved state: `load_state` first, then the rest. Two things can still differ
+from one run to the next: a script that uses the keys or the mouse, which reach the machine
+at a moment that the clock of the computer sets, and a program that uses the floppy drive,
+whose timing Hatari varies.
