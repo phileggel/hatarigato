@@ -956,6 +956,25 @@ impl Hatari {
         done
     }
 
+    /// Release the buttons of the mouse that are down. A frozen machine is told once it runs.
+    pub async fn release(&mut self) -> Result<(), String> {
+        for button in [LEFT, RIGHT] {
+            if self.held & button == 0 {
+                continue;
+            }
+            if self.frozen {
+                self.mouse()
+                    .await?
+                    .button(number(button), false)
+                    .map_err(no_window)?;
+                self.held ^= button;
+            } else {
+                self.press_button(button, false).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn can_push(&self, button: u8, down: bool) -> Result<(), String> {
         match (self.held & button != 0, down) {
             (true, true) => Err("the button is already down".into()),
@@ -967,10 +986,8 @@ impl Hatari {
     /// Press or release a button, and wait until the keyboard chip told it. One whose press was
     /// not told is released.
     async fn push(&mut self, mouse: &Mouse, button: u8, down: bool) -> Result<(), String> {
-        let number = if button == LEFT { 1 } else { 3 };
-        let lost = |why| format!("Hatari's window cannot be reached: {why}");
         let mut from = self.output.end();
-        mouse.button(number, down).map_err(lost)?;
+        mouse.button(number(button), down).map_err(no_window)?;
         self.held ^= button;
         let mut told = Vec::new();
         for _ in 0..SETTLED {
@@ -981,7 +998,7 @@ impl Hatari {
             }
         }
         if down {
-            mouse.button(number, false).map_err(lost)?;
+            mouse.button(number(button), false).map_err(no_window)?;
             self.held ^= button;
         }
         Err("the machine was told nothing: its program may read the mouse in another way".into())
@@ -998,9 +1015,7 @@ impl Hatari {
         let process = self.child.id().ok_or("Hatari is gone")?;
         let found = tokio::task::spawn_blocking(move || Mouse::over(process));
         match timeout(ANSWER, found).await {
-            Ok(Ok(found)) => {
-                found.map_err(|why| format!("Hatari's window cannot be reached: {why}"))
-            }
+            Ok(Ok(found)) => found.map_err(no_window),
             _ => Err("the X display does not answer".into()),
         }
     }
@@ -1055,7 +1070,7 @@ impl Hatari {
             from = self.told_by_mouse(from, &mut told);
         }
         self.trace(None).await?;
-        sent.map_err(|why| format!("Hatari's window cannot be reached: {why}"))?;
+        sent.map_err(no_window)?;
         Ok(sum(&told))
     }
 
@@ -1480,6 +1495,15 @@ impl Drop for Folder<'_> {
             let _ = fs::remove_dir(self.path);
         }
     }
+}
+
+/// The number that X gives a button of the mouse.
+fn number(button: u8) -> u8 {
+    if button == LEFT { 1 } else { 3 }
+}
+
+fn no_window(why: impl Display) -> String {
+    format!("Hatari's window cannot be reached: {why}")
 }
 
 /// The mouse packets among the bytes of the keyboard chip: the buttons, then the move.

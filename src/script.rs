@@ -5,6 +5,7 @@
 use std::cmp;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
+use std::path::Path;
 use std::process::{Stdio, exit};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -24,7 +25,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::hatari::Hatari;
-use crate::{bytes, expect, hex, over, run_until, up};
+use crate::{
+    Action, Button, bytes, capture_frames, capture_sound, expect, hex, insert_floppy, mouse_button,
+    move_mouse, over, press_key, run_until, up,
+};
 
 /// The argument that makes this program the process of a script.
 pub const ARGUMENT: &str = "--script";
@@ -37,6 +41,9 @@ const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
 
+/// How many calls may write a file: a capture of frames can take fifty megabytes.
+const FILES: u32 = 100;
+
 /// What a script writes: calls, then how it ended.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +55,16 @@ enum Said {
     RunUntil(String, u16),
     ReadMemory(u32, usize),
     WriteMemory(u32, String),
+    PressKey(u32),
+    MoveMouse(i32, i32),
+    PointMouse(i32, i32, u32, u32),
+    MouseButton(Button, Action),
+    InsertFloppy(String),
+    SaveState(String),
+    LoadState(String),
+    Capture(String),
+    CaptureFrames(String, u16),
+    CaptureSound(String, u16),
     Returned(Value),
     Failed(String),
 }
@@ -72,7 +89,7 @@ pub async fn run(
     let mut told = child.stdin.take().unwrap();
     let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
     let done = async {
-        let (mut calls, mut frames) = (0, 0);
+        let (mut calls, mut used) = (0, Used::default());
         let mut answer = json!(text);
         loop {
             let line = format!("{answer}\n");
@@ -96,7 +113,7 @@ pub async fn run(
             answer = if calls > CALLS {
                 json!({"Err": format!("the script makes more than {CALLS} calls")})
             } else {
-                let done = call_on(session, call, &mut frames, context).await;
+                let done = call_on(session, call, &mut used, context).await;
                 if context.ct.is_cancelled() {
                     return Err("cancelled".into());
                 }
@@ -106,10 +123,17 @@ pub async fn run(
     }
     .await;
     let _ = child.kill().await;
-    let why = match done {
+    let mut why = match done {
         Ok(value) => return Ok(value),
         Err(why) => why,
     };
+    // Nobody is told that the script left a button down.
+    if context.ct.is_cancelled() && up(session).await.is_ok() {
+        let released = session.as_mut().unwrap().release().await;
+        if let Err(held) = over(session, released) {
+            why = held;
+        }
+    }
     // One that a call lost is told already. Another can have ended since the last call.
     if session.is_none() {
         return Err(why);
@@ -121,28 +145,63 @@ pub async fn run(
     })
 }
 
+/// What a script has used of what it may, over all its calls.
+#[derive(Default)]
+struct Used {
+    frames: u64,
+    files: u32,
+}
+
 async fn call_on(
     session: &mut Option<Hatari>,
     call: Said,
-    frames: &mut u64,
+    used: &mut Used,
     context: &RequestContext<RoleServer>,
 ) -> Result<Value, String> {
-    expect(session, !matches!(call, Said::Freeze)).await?;
+    match call {
+        Said::InsertFloppy(_) => up(session).await?,
+        Said::Freeze
+        | Said::PressKey(_)
+        | Said::MoveMouse(..)
+        | Said::PointMouse(..)
+        | Said::MouseButton(..) => expect(session, false).await?,
+        _ => expect(session, true).await?,
+    }
+    // Hatari's copy of a floppy stays as long as the session.
+    if matches!(
+        call,
+        Said::InsertFloppy(_)
+            | Said::SaveState(_)
+            | Said::Capture(_)
+            | Said::CaptureFrames(..)
+            | Said::CaptureSound(..)
+    ) {
+        used.files += 1;
+        if used.files > FILES {
+            return Err(format!(
+                "the script makes more than {FILES} calls that write a file"
+            ));
+        }
+    }
+    let most = match &call {
+        Said::RunUntil(_, most) => u64::from(*most),
+        // They first go to the next frame.
+        Said::CaptureFrames(_, most) | Said::CaptureSound(_, most) => u64::from(*most) + 1,
+        _ => 0,
+    };
+    if used.frames + most > FRAMES {
+        return Err(format!("the script asks for more than {FRAMES} frames"));
+    }
     let hatari = session.as_mut().unwrap();
     let done = async {
-        Ok(match call {
+        let from = if most > 0 { hatari.frame().await? } else { 0 };
+        let done = match call {
             Said::Freeze => json!(hatari.freeze().await?),
             Said::Resume => json!(hatari.resume().await?),
             Said::Registers => json!(hatari.registers().await?),
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
-                if *frames + u64::from(most) > FRAMES {
-                    return Err(format!("the script asks for more than {FRAMES} frames"));
-                }
-                let from = hatari.frame().await?;
-                let met = run_until(hatari, &condition, most, context).await?;
-                *frames += hatari.frame().await?.saturating_sub(from);
-                json!(met)
+                json!(run_until(hatari, &condition, most, context).await?)
             }
             Said::ReadMemory(address, length) => {
                 hatari.holds(address, length, false)?;
@@ -153,8 +212,33 @@ async fn call_on(
                 hatari.holds(address, held.len(), true)?;
                 json!(hatari.write_memory(address, &held).await?)
             }
+            // As the tool is given it, for the same refusal.
+            Said::PressKey(code) => json!(press_key(hatari, &format!("{code:#04x}")).await?),
+            Said::MoveMouse(x, y) => json!(move_mouse(hatari, x, y).await?),
+            Said::PointMouse(x, y, x_at, y_at) => {
+                json!(hatari.point_mouse((x, y), [x_at, y_at]).await?)
+            }
+            Said::MouseButton(button, action) => {
+                json!(mouse_button(hatari, &button, &action).await?)
+            }
+            Said::InsertFloppy(file) => {
+                json!(insert_floppy(hatari, Path::new(&file), context).await?)
+            }
+            Said::SaveState(file) => json!(hatari.save_state(Path::new(&file)).await?),
+            Said::LoadState(file) => json!(hatari.load_state(Path::new(&file)).await?),
+            Said::Capture(file) => json!(hatari.capture(Path::new(&file)).await.map(drop)?),
+            Said::CaptureFrames(folder, frames) => {
+                json!(capture_frames(hatari, Path::new(&folder), frames, context).await?)
+            }
+            Said::CaptureSound(file, frames) => {
+                json!(capture_sound(hatari, Path::new(&file), frames, context).await?)
+            }
             Said::Returned(_) | Said::Failed(_) => unreachable!("they end the script"),
-        })
+        };
+        if most > 0 {
+            used.frames += hatari.frame().await?.saturating_sub(from);
+        }
+        Ok(done)
     }
     .await;
     over(session, done)
@@ -336,6 +420,52 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
             values.set(number(&register["address"])?, number(&register["value"])?)?;
         }
         Ok(values)
+    })?;
+
+    give(&lua, "press_key", |_, code| {
+        ask(Said::PressKey(code)).map(drop)
+    })?;
+    give(&lua, "move_mouse", |_, (x, y)| {
+        ask(Said::MoveMouse(x, y)).map(drop)
+    })?;
+    give(&lua, "point_mouse", |_, (x, y, x_at, y_at)| {
+        ask(Said::PointMouse(x, y, x_at, y_at)).map(drop)
+    })?;
+    give(
+        &lua,
+        "mouse_button",
+        |_, (button, action): (String, String)| {
+            let button = serde_json::from_value(json!(button)).map_err(Error::runtime)?;
+            let action = serde_json::from_value(json!(action)).map_err(Error::runtime)?;
+            ask(Said::MouseButton(button, action)).map(drop)
+        },
+    )?;
+    give(&lua, "insert_floppy", |_, file| {
+        ask(Said::InsertFloppy(file)).map(drop)
+    })?;
+    give(&lua, "save_state", |_, file| {
+        ask(Said::SaveState(file)).map(drop)
+    })?;
+    give(&lua, "load_state", |_, file| {
+        ask(Said::LoadState(file)).map(drop)
+    })?;
+    give(&lua, "capture", |_, file| {
+        ask(Said::Capture(file)).map(drop)
+    })?;
+    give(&lua, "capture_frames", |lua, (folder, frames)| {
+        let told = ask(Said::CaptureFrames(folder, frames))?;
+        let pictures = lua.create_table()?;
+        for one in told.as_array().into_iter().flatten() {
+            let picture = lua.create_table()?;
+            picture.set("file", one["file"].as_str())?;
+            picture.set("first", one["first"].as_u64())?;
+            picture.set("frames", one["frames"].as_u64())?;
+            pictures.push(picture)?;
+        }
+        Ok(pictures)
+    })?;
+    give(&lua, "capture_sound", |_, (file, frames)| {
+        Ok(ask(Said::CaptureSound(file, frames))?.as_u64())
     })?;
 
     lua.set_memory_limit(MEMORY)?;

@@ -378,3 +378,115 @@ fn a_script_replays_the_same_from_a_saved_state() {
     assert_eq!(refused, why);
     server.call("registers", json!({})).unwrap();
 }
+
+/// A program for $70000, which the timer's vector starts. For ever: keep each byte that the
+/// keyboard chip sends from $61000 on, and add the moves of the mouse to the words at $60000.
+const LISTENS: &str = "\\x41\\xf9\\x00\\x06\\x10\\x00\\x61\\x20\\x02\\x00\\x00\\xfc\\x0c\\x00\\x00\\xf8\\x66\\xf4\
+    \\x61\\x14\\x48\\x80\\xd1\\x79\\x00\\x06\\x00\\x00\\x61\\x0a\\x48\\x80\\xd1\\x79\\x00\\x06\\x00\\x02\\x60\\xde\
+    \\x08\\x38\\x00\\x00\\xfc\\x00\\x67\\xf8\\x10\\x38\\xfc\\x02\\x10\\xc0\\x4e\\x75";
+
+#[test]
+#[ignore = "needs a ROM image in $TOS and a display"]
+fn a_script_plays_a_scenario_that_the_machine_receives() {
+    let held = tempfile::tempdir().unwrap();
+    let floppy = |name: &str, mark: u8| {
+        let mut held_there = vec![0; 720 * 1024];
+        held_there[11..30].copy_from_slice(&[
+            0, 2, 2, 1, 0, 2, 112, 0, 0xa0, 5, 0xf9, 5, 0, 9, 0, 2, 0, 0, 0,
+        ]);
+        held_there[64] = mark;
+        let file = held.path().join(name);
+        fs::write(&file, held_there).unwrap();
+        file
+    };
+    let first = floppy("first.st", 0x11);
+    floppy("second.st", 0x22);
+    let mut server = started(json!({"tos": tos(), "floppy": first}));
+    std::thread::sleep(Duration::from_secs(4));
+
+    // The timer's vector starts a routine that is no interrupt any more, and reads the first
+    // sector to $60000 with XBIOS Floprd.
+    let text = format!(
+        r#"local here = "{}/"
+        local function start(program)
+            write_memory(0x70000, program)
+            local vector = read_memory(0x114, 4)
+            write_memory(0x114, "\x00\x07\x00\x00")
+            assert(run_until("pc = $70000", 50))
+            write_memory(0x114, vector)
+        end
+        insert_floppy(here .. "second.st")
+        freeze()
+        save_state(here .. "a.sav")
+        write_memory(0x60040, "\x00")
+        start("\x08\xb8\x00\x05\xfa\x11\x46\xfc\x23\x00\x3f\x3c\x00\x01\x42\x67\x42\x67\x3f\x3c\x00\x01"
+            .. "\x42\x67\x42\xa7\x48\x79\x00\x06\x00\x00\x3f\x3c\x00\x08\x4e\x4e\x4f\xef\x00\x14\x60\xfe")
+        assert(run_until("pc = $7002a", 500))
+        local mark = read_memory(0x60040, 1):byte()
+        load_state(here .. "a.sav")
+
+        write_memory(0x60000, ("\x00"):rep(4))
+        write_memory(0x61000, ("\x00"):rep(256))
+        start("{LISTENS}")
+        resume()
+        press_key(0x39)
+        point_mouse(100, 50, 0x60000, 0x60002)
+        move_mouse(-40, 20)
+        mouse_button("left", "press")
+        mouse_button("left", "release")
+        mouse_button("right", "click")
+        freeze()
+        local x, y = string.unpack(">i2i2", read_memory(0x60000, 4))
+        local told, heads = {{read_memory(0x61000, 256):byte(1, 256)}}, {{}}
+        local keys, i = {{told[1], told[2]}}, 3
+        while told[i] >= 0xf8 do heads[#heads + 1] = told[i] & 3 i = i + 3 end
+        capture(here .. "a.png")
+        local pictures = capture_frames(here .. "frames", 3)
+        return {{mark = mark, x = x, y = y, keys = keys, heads = heads, pictures = pictures,
+                writes = capture_sound(here .. "a.txt", 3)}}"#,
+        held.path().display()
+    );
+    let done = server.call("script", json!({"script": text})).unwrap();
+    let done = &done["returned"];
+    assert_eq!(done["mark"], 0x22);
+    assert_eq!((&done["x"], &done["y"]), (&json!(60), &json!(70)));
+    assert_eq!(done["keys"], json!([0x39, 0xb9]));
+    let mut heads: Vec<_> = done["heads"].as_array().unwrap().clone();
+    heads.dedup();
+    assert_eq!(heads, [0, 2, 0, 1, 0]);
+    let still = json!([{"file": "0001.png", "first": 1, "frames": 3}]);
+    assert_eq!(done["pictures"], still);
+    assert_eq!(done["writes"], 0);
+    let png = fs::read(held.path().join("a.png")).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!(fs::read(held.path().join("frames/0001.png")).unwrap(), png);
+    assert_eq!(fs::read_to_string(held.path().join("a.txt")).unwrap(), "");
+
+    // Cancelled with a button down, it leaves none, on a running machine or a frozen one.
+    for ends in ["while true do end", "freeze() run_until('pc = 1', 60000)"] {
+        let frozen = ends.starts_with("freeze");
+        let _ = server.call("resume", json!({}));
+        let text = format!("mouse_button('left', 'press') {ends}");
+        let call = json!({"name": "script", "arguments": {"script": text}});
+        server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+        std::thread::sleep(Duration::from_secs(2));
+        server.send(json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+        }));
+        let other = if frozen { "resume" } else { "freeze" };
+        server.call(other, json!({})).unwrap();
+        if !frozen {
+            server.call("resume", json!({})).unwrap();
+        }
+        let up = json!({"button": "left", "action": "release"});
+        let refused = server.call("mouse_button", up).unwrap_err();
+        assert_eq!(refused, "the button is not down");
+        std::thread::sleep(Duration::from_millis(200));
+        server.call("freeze", json!({})).unwrap();
+        let log = json!({"address": "0x61000", "length": 512});
+        let log = server.call("read_memory", log).unwrap();
+        let log = log["bytes"].as_str().unwrap().trim_end_matches('0');
+        assert!(log.contains("fa"), "{log}");
+        assert!(log.ends_with("f8"), "{log}");
+    }
+}
