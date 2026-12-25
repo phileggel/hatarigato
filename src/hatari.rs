@@ -693,16 +693,17 @@ impl Hatari {
     }
 
     /// Write registers of the frozen machine, which `takes` them, and read them all back. A
-    /// processor in a STOP is given no PC: Hatari would go on counting it as stopped, and its next
-    /// interrupt would come back four bytes too far.
+    /// processor in a STOP is given no PC and no SR: Hatari goes on counting it as stopped, so its
+    /// next interrupt would come back four bytes too far, and SR would be set back.
     pub async fn write_registers(
         &mut self,
         values: &BTreeMap<String, u32>,
     ) -> Result<Registers, String> {
-        if values.contains_key("pc") && !self.ask("r").await?.contains("STP=0") {
+        let stops = values.contains_key("pc") || values.contains_key("sr");
+        if stops && !self.ask("r").await?.contains("STP=0") {
             return Err(
                 "the processor waits in a STOP instruction, which only an interrupt ends: \
-                        its pc cannot be written, and nothing was"
+                        its pc and its sr cannot be written, and nothing was"
                     .into(),
             );
         }

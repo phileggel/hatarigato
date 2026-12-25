@@ -1088,7 +1088,7 @@ impl Hatarigato {
     /// answer all of them as they are then. `sr` is written first: with it, `a7` is the stack
     /// pointer of the mode that `sr` sets. The others keep their values. The processor takes the
     /// code at `pc` as `pc` is written: put the code there before. A processor that waits in a
-    /// `STOP` instruction is given no `pc`.
+    /// `STOP` instruction is given no `pc` and no `sr`.
     #[tool]
     async fn write_registers(
         &self,

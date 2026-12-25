@@ -782,21 +782,22 @@ fn a_script_calls_a_routine_with_the_registers_it_chose() {
     now["a"][3] = before["a"][3].clone();
     assert_eq!(now, before);
 
-    // Hatari would take four bytes too many off a processor that waits in a STOP, at its next
-    // interrupt: here stop #$2700, then a loop.
+    // In a STOP, here stop #$2700, Hatari sets SR back as the machine goes on, and it would come
+    // back four bytes too far from the next interrupt.
     let script = r#"
-        write_memory(0x70020, "\x4e\x72\x27\x00\x60\xfe")
+        write_memory(0x70020, "\x4e\x72\x27\x00")
         write_registers({pc = 0x70020})
         run_until(2)"#;
     server.call("script", json!({"script": script})).unwrap();
-    let values = json!({"values": {"d0": "0x99", "pc": "0x70000"}});
-    let refused = server.call("write_registers", values.clone()).unwrap_err();
-    assert!(refused.contains("waits in a STOP"), "{refused}");
-    assert_ne!(
-        server.call("registers", json!({})).unwrap()["d"][0],
-        "0x00000099"
-    );
-    let script = r#"write_registers({sr = 0x2300}) assert(run_until("pc = $70024", 2))"#;
-    server.call("script", json!({"script": script})).unwrap();
-    server.call("write_registers", values).unwrap();
+    let write = |server: &mut Server, name: &str, value: &str| {
+        let values = json!({"values": {"d0": "0x99", name: value}});
+        server.call("write_registers", values)
+    };
+    for (name, value) in [("pc", "0x70000"), ("sr", "0x2300")] {
+        let refused = write(&mut server, name, value).unwrap_err();
+        assert!(refused.contains("waits in a STOP"), "{refused}");
+        let held = server.call("registers", json!({})).unwrap();
+        assert_ne!(held["d"][0], "0x00000099");
+    }
+    write(&mut server, "d1", "0x1").unwrap();
 }
