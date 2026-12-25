@@ -86,6 +86,7 @@ debugger() {{
             b) breakpoint "$what" ;;
             r) registers ;;
             info) mfp ;;
+            trace) echo "$what" >> "$0.traced" ;;
             statesave) statesave "$what" ;;
             stateload) loading=$what ;;
             s) step ;;
@@ -1713,4 +1714,100 @@ fn a_cancelled_capture_of_frames_keeps_nothing_and_leaves_the_machine_frozen() {
         "the machine is frozen"
     );
     assert!(!fs::exists(folder).unwrap());
+}
+
+fn ask_sound(hatari: &False, file: &str, frames: u32) -> Value {
+    json!({"file": hatari.path(file), "frames": frames})
+}
+
+#[test]
+fn each_write_to_the_sound_chip_is_kept_with_its_frame() {
+    // The first run goes to the next frame. The two writes of a frame are the same.
+    let plays = r#"
+hit() {
+    n=$((${n:-0} + 1))
+    for _ in 1 2; do
+        printf 'ym write ff8802=0x%x video_cyc=148 148@0 pc=70038 instr_cycle 12\n' $n
+        printf 'ym write data reg=0xa val=0x%x video_cyc=148 148@0 pc=70038 instr_cycle 12\n' $n
+    done
+    echo "ym write ignored ff8803=0x0 video_cyc=180 180@0 pc=70040 instr_cycle 24"
+    echo "1. CPU breakpoint condition(s) matched 1 times."
+}"#;
+    let hatari = False::with(SOUND, plays, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let running = server.call("capture_sound", ask_sound(&hatari, "a", 2));
+    assert_eq!(running.unwrap_err(), "the machine is running");
+    server.call("freeze", json!({})).unwrap();
+    for (file, frames, why) in [
+        ("a", 0, "frames: 0"),
+        ("disk.st", 2, "already there"),
+        ("nowhere/a", 2, "not written"),
+    ] {
+        let refused = server.call("capture_sound", ask_sound(&hatari, file, frames));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert!(!fs::exists(hatari.path("hatari.traced")).unwrap());
+
+    let done = server.call("capture_sound", ask_sound(&hatari, "a", 2));
+    assert_eq!(
+        done.unwrap(),
+        json!({"file": hatari.path("a"), "writes": 4, "state": "frozen"})
+    );
+    let kept = fs::read_to_string(hatari.path("a")).unwrap();
+    assert_eq!(kept, "1 10 0x02\n1 10 0x02\n2 10 0x03\n2 10 0x03\n");
+    let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+    assert_eq!(traced, "psg_write\nnone\n");
+}
+
+#[test]
+fn sounds_that_are_not_whole_are_refused() {
+    let matched = r#"echo "1. CPU breakpoint condition(s) matched 1 times.""#;
+    for (plays, why) in [
+        // More than the server keeps of what Hatari writes.
+        (
+            "yes 'ym write data reg=0x7 val=0x38 pc=70038' | head -n 20000",
+            "frame 1 has more writes",
+        ),
+        // It can still be there whole, but would not be after other calls.
+        (
+            "yes 'ym write data reg=0x7 val=0x38 pc=70038' | head -n 7000",
+            "frame 1 has more writes",
+        ),
+        ("echo 'ym reset video_cyc=240'", "resets the sound chip"),
+        ("echo 'ym write data reg=0x7 val='", "cannot be read in"),
+    ] {
+        let hatari = False::with(SOUND, &format!("hit() {{ {plays}; {matched}; }}"), "exit 0");
+        let mut server = frozen(&hatari);
+        let refused = server.call("capture_sound", ask_sound(&hatari, "a", 2));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!fs::exists(hatari.path("a")).unwrap());
+        let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+        assert_eq!(traced, "psg_write\nnone\n");
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_cancelled_capture_of_sound_keeps_nothing_and_leaves_no_trace() {
+    // The first run ends, and the one that is traced does not.
+    let once = "hit() { [ -z \"$ran\" ] || return 1; ran=1; \
+                echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    let call = json!({"name": "capture_sound", "arguments": ask_sound(&hatari, "a", 5)});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    assert!(!fs::exists(hatari.path("a")).unwrap());
+    let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+    assert_eq!(traced, "psg_write\nnone\n");
 }

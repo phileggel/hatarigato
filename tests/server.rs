@@ -26,6 +26,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
         [
             "capture",
             "capture_frames",
+            "capture_sound",
             "freeze",
             "hardware",
             "insert_floppy",

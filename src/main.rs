@@ -25,7 +25,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use hatari::{Ended, Folder, Hardware, Hatari, Machine, Registers, Settings, free, keep};
+use hatari::{Ended, Folder, Hardware, Hatari, Machine, Registers, Settings, free, keep, writable};
 
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
@@ -211,6 +211,24 @@ struct Shown {
     first: u16,
     /// How many frames it lasts, among those that were asked.
     frames: u16,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SoundRequest {
+    /// Path of the new file.
+    file: PathBuf,
+    /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
+    /// modes, and Hatari takes that time.
+    frames: u16,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Sounds {
+    file: PathBuf,
+    /// How many writes the file holds.
+    writes: usize,
+    state: State,
 }
 
 /// The longest move of the mouse, in pixels: two seconds of it.
@@ -519,6 +537,39 @@ impl Hatarigato {
         });
         Ok(Json(Pictures {
             pictures: pictures.collect(),
+            state: State::Frozen,
+        }))
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and keep each value
+    /// written to a register of its sound chip, the YM2149, in a new file. A write is a line,
+    /// in the order they came: the frame, where the first whole one is 1, the register, 0 to 15,
+    /// and the value, such as `12 7 0x38`. Registers 0 to 13 make the sound; 14 and 15 are ports,
+    /// which the floppy drive and the printer use. A file that is already there is refused, and
+    /// so is one above 16 MiB. Leaves the machine frozen, also when cancelled, and then keeps
+    /// nothing.
+    #[tool]
+    async fn capture_sound(
+        &self,
+        Parameters(request): Parameters<SoundRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Sounds>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        if request.frames == 0 {
+            return Err("frames: 0 leaves the machine no time to play".into());
+        }
+        writable(&request.file)?;
+        let hatari = session.as_mut().unwrap();
+        let done = tokio::select! {
+            done = hatari.capture_sound(request.frames) => done,
+            () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
+        };
+        let sounds = over(&mut session, done)?;
+        keep(&request.file, sounds.as_bytes())?;
+        Ok(Json(Sounds {
+            file: request.file,
+            writes: sounds.lines().count(),
             state: State::Frozen,
         }))
     }

@@ -66,6 +66,12 @@ const MATCHED: &str = "CPU breakpoint condition(s) matched";
 /// What it writes when it takes a breakpoint.
 const TAKEN: &str = "condition(s) added:";
 
+/// What it writes, traced, for each value that a register of the sound chip takes.
+const WRITTEN: &str = "ym write data reg=";
+
+/// What it writes when the program resets that chip, whose registers then lose their values.
+const RESET: &str = "ym reset";
+
 /// What it writes when it takes a floppy image.
 const INSERTED: &str = "Inserted disk '";
 
@@ -83,6 +89,9 @@ const HELD_FOR: u64 = 5;
 const STEP: i32 = 32;
 const FRAME: Duration = Duration::from_millis(20);
 
+/// The trace of each byte the keyboard chip sends.
+const MOUSE: &str = "ikbd_acia";
+
 /// The buttons of the mouse, as the keyboard chip tells them.
 pub const LEFT: u8 = 2;
 pub const RIGHT: u8 = 1;
@@ -91,6 +100,9 @@ pub const RIGHT: u8 = 1;
 /// bring its pointer where it is asked.
 const SETTLED: u32 = 25;
 const TRIES: u32 = 8;
+
+/// The most characters a file of sounds holds: more than a million writes.
+const SOUNDS: usize = 16 << 20;
 
 /// The pixels of the window for one of the machine's, the size of its screen, and a position.
 type Look = ((i32, i32), (i32, i32), (i32, i32));
@@ -564,11 +576,12 @@ impl Hatari {
         Ok(matched(1))
     }
 
-    /// Freeze a machine left in the middle of a run, and leave it no breakpoint.
+    /// Freeze a machine left in the middle of a run, and leave it no breakpoint and no trace.
     pub async fn halt(&mut self) -> Result<(), String> {
         if !self.frozen {
             self.freeze().await?;
         }
+        self.trace(None).await?;
         self.ask("b all").await.map(drop)
     }
 
@@ -662,6 +675,47 @@ impl Hatari {
             }
         }
         Ok(pictures)
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and give each
+    /// write to a register of the sound chip as a line: the frame, the register, the value.
+    pub async fn capture_sound(&mut self, frames: u16) -> Result<String, String> {
+        self.next_frame().await?;
+        self.trace(Some("psg_write")).await?;
+        let done = self.sounds(frames).await;
+        // One that failed may have lost Hatari, and has said so.
+        if self.frozen && !self.ended() {
+            self.trace(None).await?;
+        }
+        done
+    }
+
+    async fn sounds(&mut self, frames: u16) -> Result<String, String> {
+        let mut sounds = String::new();
+        for frame in 1..=frames {
+            let from = self.output.end();
+            self.next_frame().await?;
+            let told = self.output.whole(from).ok_or_else(|| {
+                format!("frame {frame} has more writes to the sound chip than can be followed")
+            })?;
+            if told.lines().any(|line| line.starts_with(RESET)) {
+                return Err(format!(
+                    "the machine resets the sound chip in frame {frame}, which is no write"
+                ));
+            }
+            for line in told.lines().filter(|line| line.contains(WRITTEN)) {
+                let (register, value) = sound(line).ok_or_else(|| {
+                    format!("a write to the sound chip cannot be read in: {line}")
+                })?;
+                sounds += &format!("{frame} {register} 0x{value:02x}\n");
+            }
+            if sounds.len() > SOUNDS {
+                return Err(format!(
+                    "the sounds take more than {SOUNDS} characters by frame {frame}"
+                ));
+            }
+        }
+        Ok(sounds)
     }
 
     async fn next_frame(&mut self) -> Result<(), String> {
@@ -878,7 +932,7 @@ impl Hatari {
     pub async fn click(&mut self, button: u8) -> Result<(), String> {
         self.can_push(button, true)?;
         let mouse = self.mouse().await?;
-        self.trace(true).await?;
+        self.trace(Some(MOUSE)).await?;
         let mut done = self.push(&mouse, button, true).await;
         if done.is_ok() {
             done = self.runs_for(HELD_FOR).await;
@@ -887,7 +941,7 @@ impl Hatari {
             done = done.and(up);
         }
         // A machine that is gone or was frozen by hand is told first.
-        self.trace(false).await?;
+        self.trace(None).await?;
         done
     }
 
@@ -895,10 +949,10 @@ impl Hatari {
     pub async fn press_button(&mut self, button: u8, down: bool) -> Result<(), String> {
         self.can_push(button, down)?;
         let mouse = self.mouse().await?;
-        self.trace(true).await?;
+        self.trace(Some(MOUSE)).await?;
         let done = self.push(&mouse, button, down).await;
         // A machine that is gone or was frozen by hand is told first.
-        self.trace(false).await?;
+        self.trace(None).await?;
         done
     }
 
@@ -982,7 +1036,7 @@ impl Hatari {
     /// Move the mouse smoothly, and give the move that the machine's keyboard chip told.
     async fn glide(&mut self, x: i32, y: i32, zoom: (i32, i32)) -> Result<(i32, i32), String> {
         let mut mouse = self.mouse().await?;
-        let mut from = self.trace(true).await?;
+        let mut from = self.trace(Some(MOUSE)).await?;
         let mut told = Vec::new();
         let sum = |told: &[u8]| packets(told).fold((0, 0), |sum, (_, x, y)| (sum.0 + x, sum.1 + y));
         let steps = (x.abs().max(y.abs()) + STEP - 1) / STEP;
@@ -1000,15 +1054,15 @@ impl Hatari {
             sleep(FRAME).await;
             from = self.told_by_mouse(from, &mut told);
         }
-        self.trace(false).await?;
+        self.trace(None).await?;
         sent.map_err(|why| format!("Hatari's window cannot be reached: {why}"))?;
         Ok(sum(&told))
     }
 
-    /// Have Hatari tell each byte its keyboard chip sends, or no more. Gives where that starts.
-    async fn trace(&mut self, on: bool) -> Result<usize, String> {
+    /// Have Hatari tell what one of its chips does, or no more. Gives where that starts.
+    async fn trace(&mut self, what: Option<&str>) -> Result<usize, String> {
         let from = self.output.end();
-        let what = if on { "ikbd_acia" } else { "none" };
+        let what = what.unwrap_or("none");
         if self.frozen {
             self.ask(&format!("trace {what}")).await?;
         } else {
@@ -1321,6 +1375,11 @@ impl Output {
         kept.dropped + kept.text.len()
     }
 
+    /// All that was written from a point on, unless it is more than what is always kept.
+    fn whole(&self, from: usize) -> Option<String> {
+        (self.end() - from <= KEPT).then(|| self.since(from))
+    }
+
     fn since(&self, from: usize) -> String {
         let kept = self.kept.lock().unwrap();
         kept.text[from.saturating_sub(kept.dropped)..].into()
@@ -1439,6 +1498,13 @@ fn packets(mut bytes: &[u8]) -> impl Iterator<Item = (u8, i32, i32)> {
     })
 }
 
+/// The register and the value in a write to the sound chip, as Hatari traces it.
+fn sound(line: &str) -> Option<(u8, u8)> {
+    let (register, rest) = line.strip_prefix(WRITTEN)?.split_once(" val=")?;
+    let byte = |told: &str| u8::from_str_radix(told.strip_prefix("0x")?, 16).ok();
+    Some((byte(register)?, byte(rest.split(' ').next()?)?))
+}
+
 fn decimal(told: &str) -> Option<u64> {
     let digits = told
         .split_whitespace()
@@ -1514,6 +1580,15 @@ pub fn free(file: &Path) -> Result<(), String> {
         )),
         Err(_) => Ok(()),
     }
+}
+
+/// Refuse a new file that could not be written, before the work it is to hold.
+pub fn writable(file: &Path) -> Result<(), String> {
+    free(file)?;
+    let folder = file.parent().filter(|folder| *folder != Path::new(""));
+    tempfile::tempfile_in(folder.unwrap_or(Path::new(".")))
+        .map(drop)
+        .map_err(|why| format!("{}: not written: {why}", file.display()))
 }
 
 /// Write a file the agent named: never over one that came meanwhile, and whole or not at all.
@@ -2294,5 +2369,61 @@ mod tests {
         assert!(refused.starts_with("the machine was reset"), "{refused}");
         assert_eq!(hatari.frame().await.unwrap(), 0);
         hatari.capture_frames(3).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_writes_to_the_sound_chip_are_those_of_the_program() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        // Take the frame's interrupt for $70030, and wait for ever.
+        let program = "$41 $f9 $00 $07 $00 $80 $21 $fc $00 $07 $00 $30 $00 $70 \
+                       $46 $fc $23 $00 $60 $fe";
+        // Each frame: a note from the list at $70080 to register 0, twice, then $38 to register
+        // 7 by one long.
+        let each = "$11 $fc $00 $00 $88 $00 $11 $d0 $88 $02 $11 $d8 $88 $02 \
+                    $21 $fc $07 $00 $38 $00 $88 $00 $4e $73";
+        let notes = [0x1c, 0xfe, 0xef, 0xef, 0x0a, 0x00];
+        hatari.write_memory(0x70080, &notes).await.unwrap();
+        for command in [
+            &format!("w $70000 {program}"),
+            &format!("w $70030 {each}"),
+            "r pc=$70000",
+            "r sr=$2700",
+        ] {
+            hatari.ask(command).await.unwrap();
+        }
+        let state = hatari.folder.path().join("a.sav");
+        hatari.save_state(&state).await.unwrap();
+        let first = hatari.capture_sound(5).await.unwrap();
+        // The frame that was under way, and so the first note, is before the first whole one.
+        let start = notes
+            .iter()
+            .position(|note| first.starts_with(&format!("1 0 {note:#04x}\n")));
+        let start = start.unwrap_or_else(|| panic!("{first}"));
+        assert!(start <= 1, "{first}");
+        let expected: String = (1..=5)
+            .map(|frame| {
+                let note = notes[start + frame - 1];
+                format!("{frame} 0 {note:#04x}\n{frame} 0 {note:#04x}\n{frame} 7 0x38\n")
+            })
+            .collect();
+        assert_eq!(first, expected);
+        assert!(hatari.frozen);
+
+        hatari.load_state(&state).await.unwrap();
+        assert_eq!(hatari.capture_sound(5).await.unwrap(), first);
+        // No trace is left on.
+        let from = hatari.output.end();
+        hatari.run_until("pc = 1", 3).await.unwrap();
+        assert!(!hatari.output.since(from).contains("ym write"));
+
+        // Each frame resets the chips.
+        hatari.ask("w $70030 $4e $70 $4e $73").await.unwrap();
+        let refused = hatari.capture_sound(2).await.unwrap_err();
+        assert!(
+            refused.contains("resets the sound chip in frame 1"),
+            "{refused}"
+        );
     }
 }
