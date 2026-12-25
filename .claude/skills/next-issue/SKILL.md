@@ -15,11 +15,11 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 4. **Run it for real.** For a tool:
    `TOS=<image> xvfb-run -a cargo test -- --ignored`. Ask where a ROM image is
    if none is known. A step that was not run is reported as not run.
-5. **Review.** Commit, so that new files are read too, then one `/code-review medium` of the
+5. **Review.** A branch cut from another one waits until that one is merged, then is put on a
+   fresh `main`, without the other's commits. Commit, so that new files are read too, then one `/code-review medium` of the
    branch. Settle each finding as `CLAUDE.md` says, and read the diff for what its rule 2
    bans.
-6. **Land.** One commit, its corrections as fixups. A branch cut from another one is first
-   put on a fresh `main`, without that other's commits. For a tool, run step 4
+6. **Land.** One commit, its corrections as fixups. For a tool, run step 4
    again on the last commit, with nothing left uncommitted. Push the branch, where the
    hook runs the gate, and open the pull request that closes the issue. Its body holds one
    line per finding of the review, with what became of it, or `review: no finding`; for
@@ -28,7 +28,8 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
    brings the body up to date, with a new live run. Move the issue to In review. A pull
    request that gets no `Quality` run is in conflict with `main`, or not seen yet:
    `gh pr view <n> --json mergeable` tells which, asked again while it reads `UNKNOWN`. A
-   conflict is settled at once, by merging `main` into the branch. Once
+   conflict is settled at once, by merging `main` into the branch, and what was settled
+   by hand is reviewed as in step 5. Once
    `Quality` is green, on the pull request and on the head of `main` (except for what repairs it), the live run of the
    last commit has no failure and every finding is settled, squash it into `main` under the commit's title and body:
    `gh pr merge <n> --squash --subject "<title> (#<n>)" --body "<body>"`.
