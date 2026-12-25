@@ -132,7 +132,8 @@ struct Speed {
 struct RunRequest {
     /// A breakpoint condition of Hatari's debugger, such as `pc = $fc0030`,
     /// `( $4ba ).l > 1000 && d0 = 1`, or `( $4ba ).l ! ( $4ba ).l` for a value that changes.
-    condition: String,
+    /// Left out, the machine runs for all the frames.
+    condition: Option<String>,
     /// How many frames of the machine to run at most, 1 to 65535. An ST shows 50 a second,
     /// 60 or 71 in some modes.
     frames: u16,
@@ -441,12 +442,12 @@ async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String
 
 async fn run_until(
     hatari: &mut Hatari,
-    condition: &str,
+    condition: Option<&str>,
     frames: u16,
     context: &RequestContext<RoleServer>,
 ) -> Result<bool, String> {
     tokio::select! {
-        done = hatari.run_until(condition, frames) => done,
+        done = hatari.run_until(condition.unwrap_or(hatari::NEVER), frames) => done,
         // The machine is left as it was found: frozen.
         () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
     }
@@ -707,7 +708,13 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
-        let done = run_until(hatari, &request.condition, request.frames, &context).await;
+        let done = run_until(
+            hatari,
+            request.condition.as_deref(),
+            request.frames,
+            &context,
+        )
+        .await;
         let met = over(&mut session, done)?;
         Ok(Json(Ran {
             state: State::Frozen,
@@ -948,6 +955,7 @@ impl Hatarigato {
     /// what the tools do. There an address is a number, bytes are a string for `string.unpack`,
     /// `registers()` has the numbers `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, `hardware()` has
     /// each value by its address, and `run_until` returns whether the condition was met.
+    /// `run_until(frames)` has no condition.
     ///
     /// It has these too, which take what the tools take, in this order: `press_key(scancode)`,
     /// `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
