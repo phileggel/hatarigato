@@ -32,18 +32,21 @@ of frames. It reads the values with `...`, in the order they were given:
 ```lua
 -- Run from a saved state for a number of frames, and give a word of the memory.
 local state, frames, address = ...
+freeze()
 load_state(state)
 run_until(tonumber(frames))
 return string.unpack(">I2", read_memory(tonumber(address), 2))
 ```
 
 The tool takes them as a list, `values`, such as `["/tmp/a.sav", 400, 1210]`. A number arrives
-as a number and a text as a text; nothing else is taken. Its machine is frozen already.
+as a number and a text as a text; nothing else is taken, nor a number of 2^63 or more, which
+would be rounded.
 
 The command takes what follows the name of the file, and each value is a text, even one that
 reads like a number: `hatarigato run --tos etos192us.img scenario.lua a.sav 400 0x4ba`.
-`tonumber` takes a number as well as a text, so the same script serves both. The command's
-machine is running, so there the script calls `freeze()` first.
+`tonumber` takes a number as well as a text, so the same script serves both. It begins with
+`freeze()`, since the machine of the command is running: for the tool, `resume` one that is
+frozen first.
 
 A value that was not given is `nil`.
 

@@ -3264,6 +3264,18 @@ fn a_script_is_given_values() {
     }
     let read = json!({"address": "0x70000", "length": 1});
     assert_eq!(server.call("read_memory", read).unwrap()["bytes"], "00");
+    // Lua would hold another number.
+    for long in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551616",
+    ] {
+        let long: Value = serde_json::from_str(long).unwrap();
+        let call = json!({"script": "return ...", "values": [long]});
+        let refused = server.call("script", call).unwrap_err();
+        let why = "values: number 1 is too large to arrive as it is\nThe machine is frozen.";
+        assert_eq!(refused, why);
+    }
     // More than a call of Lua takes.
     let many = vec![1; 2_000_000];
     let refused = server.call("script", json!({"script": "return 1", "values": many}));
@@ -3299,4 +3311,21 @@ fn the_command_gives_what_follows_its_script_as_texts() {
             .unwrap()
             .contains(": not UTF-8\nusage: ")
     );
+}
+
+#[test]
+fn a_value_refused_once_hatari_fell_does_not_hide_it() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let pid = children(server.child.id())[0];
+    // SAFETY: the server has not reaped it, so its pid is still its own.
+    unsafe { libc::kill(pid as i32, libc::SIGSEGV) };
+    assert!(gone(pid));
+    let call = json!({"script": "return 1", "values": [true]});
+    let refused = server.call("script", call).unwrap_err();
+    assert!(
+        refused.starts_with("Hatari ended on its own: signal 11"),
+        "{refused}"
+    );
+    assert!(!refused.contains("The machine is"), "{refused}");
 }

@@ -42,6 +42,9 @@ const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
 
+/// Where the integers of Lua end.
+const INTEGERS: f64 = 9_223_372_036_854_775_808.0;
+
 /// How many calls may use the keys and the mouse: each takes the time of the machine, up to a
 /// few seconds.
 const INPUTS: u32 = 1000;
@@ -102,13 +105,19 @@ pub async fn run(
     values: &[Value],
     cancelled: &CancellationToken,
 ) -> Result<Value, String> {
+    up(session).await?;
     for (n, value) in values.iter().enumerate() {
+        let n = n + 1;
         if !value.is_number() && !value.is_string() {
-            let n = n + 1;
             return Err(format!("values: number {n} is no number and no text"));
         }
+        // Lua's integers end there, and from there on a longer one is read rounded.
+        if value.as_i64().is_none() && value.as_f64().is_some_and(|n| n.abs() >= INTEGERS) {
+            return Err(format!(
+                "values: number {n} is too large to arrive as it is"
+            ));
+        }
     }
-    up(session).await?;
     let (held, fast) = {
         let hatari = session.as_ref().unwrap();
         (hatari.held, hatari.fast)
@@ -631,7 +640,6 @@ fn evaluate(text: &str, values: &[Value]) -> mlua::Result<Value> {
     let values = values.iter().map(|value| match (value, value.as_i64()) {
         (_, Some(n)) => Ok(LuaValue::Integer(n)),
         (Value::String(text), _) => text.as_str().into_lua(&lua),
-        // As Lua reads an integer that is too long for it.
         _ => value.as_f64().into_lua(&lua),
     });
     let values = values.collect::<mlua::Result<MultiValue>>()?;
@@ -811,12 +819,11 @@ fn order(a: &LuaValue, b: &LuaValue) -> mlua::Result<cmp::Ordering> {
 
 /// An integer against a number, with nothing rounded.
 fn against(integer: i64, number: f64) -> Option<cmp::Ordering> {
-    const END: f64 = 9_223_372_036_854_775_808.0;
     if number.is_nan() {
         None
-    } else if number >= END {
+    } else if number >= INTEGERS {
         Some(cmp::Ordering::Less)
-    } else if number < -END {
+    } else if number < -INTEGERS {
         Some(cmp::Ordering::Greater)
     } else {
         let whole = number.floor();
