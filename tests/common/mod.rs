@@ -1,6 +1,8 @@
 //! The built program, driven as an MCP client drives it: JSON lines over stdio.
 #![allow(dead_code)]
 
+pub mod floppy;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};

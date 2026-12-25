@@ -649,3 +649,25 @@ fn a_name_where_the_processor_stops_is_refused_and_a_loop_is_not() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_program_of_the_floppy_starts_by_itself() {
+    let held = tempfile::tempdir().unwrap();
+    let disk = common::floppy::made();
+    for (name, bytes) in [
+        ("a disk.st", &disk),
+        ("a.msa", &common::floppy::packed(&disk)),
+    ] {
+        let floppy = held.path().join(name);
+        fs::write(&floppy, bytes).unwrap();
+        for (program, word) in [(r"A:\PROG.PRG", "1111"), (r"a:\games\play.tos", "2222")] {
+            let mut server = started(json!({
+                "tos": tos(), "floppy": floppy, "program": program, "window": false
+            }));
+            server.call("freeze", json!({})).unwrap();
+            let runs = json!({"condition": format!("($60000).w = ${word}"), "frames": 2000});
+            assert_eq!(server.call("run_until", runs).unwrap()["met"], true);
+        }
+    }
+}

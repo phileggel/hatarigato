@@ -36,6 +36,7 @@ if [ "$1" = --version ]; then echo "{version}"; exit; fi
 for word; do
     [ "$before" = --cmd-fifo ] && fifo=$word
     [ "$before" = --disk-a ] && echo "Inserted disk '$word' to drive A:."
+    [ "$before" = --auto ] && echo "$word" > "$0.auto"
     before=$word
 done
 quit() {{ {on_quit}; }}
@@ -2533,6 +2534,128 @@ fn a_script_gives_a_speed_as_true_or_false_only() {
         let why = format!("fast_forward takes true or false, and this is of type {kind}");
         assert!(refused.contains(&why), "{refused}");
     }
+}
+
+#[test]
+fn a_program_that_is_not_on_the_floppy_is_refused() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    let disk = common::floppy::made();
+    let mut round = disk.clone();
+    // The folder comes back to itself: cluster 5 says that 3 follows.
+    round[512 + 7..512 + 9].copy_from_slice(&[0x3f, 0]);
+    // Or it goes on in a cluster that is free.
+    let mut lost = disk.clone();
+    lost[512 + 4..512 + 6].copy_from_slice(&[0x0f, 0]);
+    // The machine takes it that there are two tables, whatever is said of them.
+    let mut said = disk.clone();
+    said[16] = 1;
+    // Folders and tracks of far more bytes than there are.
+    let mut vast = disk.clone();
+    vast[13] = 255;
+    vast[512 + 4..512 + 6].copy_from_slice(&[0x3f, 0]);
+    let mut burst = common::floppy::packed(&disk)[..10].to_vec();
+    burst.extend([0xff, 0xfc]);
+    burst.extend([0xe5, 0, 0xff, 0xff].repeat(0x3fff));
+    let images = [
+        ("lost.st", lost),
+        ("said.st", said),
+        ("vast.st", vast),
+        ("burst.msa", burst),
+        ("disk.st", disk.clone()),
+        ("disk.msa", common::floppy::packed(&disk)),
+        ("round.st", round),
+        ("blank.st", vec![0; 737_280]),
+        ("cut.msa", common::floppy::packed(&disk)[..600].to_vec()),
+        ("none.st", Vec::new()),
+    ];
+    for (name, bytes) in &images {
+        fs::write(hatari.path(name), bytes).unwrap();
+    }
+    let pid = server.child.id();
+    let mut start = |floppy: Option<&str>, program: &str| {
+        let mut request = hatari.request();
+        request["program"] = json!(program);
+        if let Some(floppy) = floppy {
+            request["floppy"] = json!(hatari.path(floppy));
+        }
+        let started = server.call("start", request);
+        if started.is_ok() {
+            server.call("stop", json!({})).unwrap();
+        }
+        let told = fs::read_to_string(hatari.path("hatari.auto")).unwrap_or_default();
+        let _ = fs::remove_file(hatari.path("hatari.auto"));
+        started.map(|_| told)
+    };
+    for floppy in ["disk.st", "disk.msa"] {
+        for (asked, told) in [
+            (r"A:\PROG.PRG", "A:\\PROG.PRG\n"),
+            (r"a:\games\play.tos", "A:\\GAMES\\PLAY.TOS\n"),
+        ] {
+            assert_eq!(start(Some(floppy), asked).unwrap(), told);
+        }
+        for (asked, why) in [
+            (r"A:\NONE.PRG", "not on the floppy"),
+            (r"A:\PLAY.TOS", "not on the floppy"),
+            (r"A:\GAMES\PROG.PRG", "not on the floppy"),
+            (r"A:\PROG.PRG\PLAY.TOS", "not on the floppy"),
+            (r"A:\EMPTY.PRG", "not on the floppy"),
+            (r"A:\GAMES", "not a .PRG, .APP, .TOS or .TTP"),
+            (r"A:\GAMES\FILE1.DAT", "not a .PRG, .APP, .TOS or .TTP"),
+            (r"C:\PROG.PRG", "not a path of the floppy"),
+            ("PROG.PRG", "not a path of the floppy"),
+            (r"A:\\PROG.PRG", "not a path of the floppy"),
+            (r"A:\LONGNAMES.PRG", "not a path of the floppy"),
+            (r"A:\PRÖG.PRG", "not a path of the floppy"),
+            ("", "not a path of the floppy"),
+            (
+                r"A:\PR@G.PRG",
+                "the desktop starts no name that holds @, { or }",
+            ),
+            (
+                r"A:\{X\PROG.PRG",
+                "the desktop starts no name that holds @, { or }",
+            ),
+            (
+                &format!("A:\\{}A.PRG", "FOLDER12\\".repeat(13)),
+                "longer than the 123 characters that the desktop takes",
+            ),
+        ] {
+            let refused = start(Some(floppy), asked).unwrap_err();
+            let told = format!("program: {asked}: {why}");
+            assert!(refused.starts_with(&told), "{refused}");
+        }
+    }
+    start(Some("said.st"), r"A:\GAMES\PLAY.TOS").unwrap();
+    // A folder that is not read whole does not say what is not in it.
+    for floppy in [
+        "round.st",
+        "lost.st",
+        "vast.st",
+        "burst.msa",
+        "blank.st",
+        "cut.msa",
+        "none.st",
+    ] {
+        let refused = start(Some(floppy), r"A:\GAMES\NONE.TOS").unwrap_err();
+        assert!(refused.contains("cannot be read"), "{floppy}: {refused}");
+    }
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let most = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM"))
+        .unwrap();
+    let most: u64 = most.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(most < 100_000, "it took {most} KiB");
+    let refused = start(None, r"A:\PROG.PRG").unwrap_err();
+    assert_eq!(refused, "program: there is no floppy to start it from");
+
+    // The version of the ROM is in its header.
+    fs::write(hatari.path("tos.img"), [0x60, 0x2e, 1, 2, 0, 0]).unwrap();
+    let refused = start(Some("disk.st"), r"A:\PROG.PRG").unwrap_err();
+    let why = "program: Hatari starts one by itself from TOS 1.04 on, and this ROM is 1.02";
+    assert_eq!(refused, why);
+    assert_eq!(hatari.sessions(), 0);
 }
 
 #[test]

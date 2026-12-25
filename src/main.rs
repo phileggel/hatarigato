@@ -1,3 +1,4 @@
+mod floppy;
 mod hatari;
 mod mouse;
 mod screen;
@@ -40,6 +41,9 @@ struct StartRequest {
     /// Path of a floppy image for drive A. The machine works on a copy: the file is never
     /// changed.
     floppy: Option<PathBuf>,
+    /// Path of a program on that floppy, such as `A:\FOLDER\NAME.PRG`: the desktop runs it once
+    /// the machine has started, with no key and no click. One that is not there is refused.
+    program: Option<String>,
     /// The machine to emulate. Default: st.
     #[serde(default)]
     machine: Machine,
@@ -621,6 +625,7 @@ impl Hatarigato {
         let settings = Settings {
             tos: request.tos,
             floppy: request.floppy,
+            program: request.program,
             machine: request.machine,
             memory_kib: request.memory_kib,
             window: request.window,
