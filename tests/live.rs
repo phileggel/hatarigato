@@ -111,19 +111,22 @@ fn the_frozen_machine_does_not_move_and_the_resumed_one_does() {
     let mut server = started(json!({"tos": tos(), "window": false}));
     // EmuTOS waits at its desktop, in a loop that reads the time.
     std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
     let mut seen = Vec::new();
     for _ in 0..2 {
-        server.call("freeze", json!({})).unwrap();
-        for _ in 0..2 {
-            seen.push(server.call("registers", json!({})).unwrap());
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        server.call("resume", json!({})).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        seen.push(server.call("registers", json!({})).unwrap());
+        std::thread::sleep(Duration::from_secs(1));
     }
     assert_eq!(seen[0], seen[1]);
-    assert_ne!(seen[1], seen[2]);
-    assert_eq!(seen[2], seen[3]);
+    // On a busy computer it can take a while to move.
+    let moved = (0..50).any(|_| {
+        server.call("resume", json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        server.call("freeze", json!({})).unwrap();
+        server.call("registers", json!({})).unwrap() != seen[0]
+    });
+    assert!(moved);
+    server.call("resume", json!({})).unwrap();
     // The ROM of this image is at 0xfc0000, and the machine runs in it.
     let pc = seen[0]["pc"].as_str().unwrap();
     assert!(pc.starts_with("0x00fc"), "{pc}");
@@ -253,9 +256,15 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
         assert_eq!(server.call("run_until", never).unwrap()["met"], false);
         begun.elapsed().as_secs_f64()
     };
-    let a_second = 3000.0 / run(3000);
-    let took = run((17.0 * a_second).min(65535.0) as u32);
-    assert!(took > 10.5, "{took} seconds, at {a_second} frames a second");
+    let mut frames = 3000;
+    loop {
+        let took = run(frames);
+        if took > 10.5 {
+            break;
+        }
+        assert!(frames < 65535, "{frames} frames in {took} seconds");
+        frames = (f64::from(frames) * 17.0 / took).min(65535.0) as u32;
+    }
 
     for (condition, said) in [
         ("nonsense = 1", "invalid variable/register/symbol name"),

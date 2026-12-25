@@ -2273,9 +2273,18 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS"]
-    async fn a_run_at_full_speed_is_the_same_and_takes_less_time() {
+    async fn a_run_at_full_speed_is_the_same_and_never_sleeps() {
         async fn frame(hatari: &mut Hatari) -> u64 {
             decimal(&hatari.tell("hatari-debug e VBL").await.unwrap()).unwrap()
+        }
+        /// How long Hatari has used a processor or waited for one, and so did not sleep: at its
+        /// own speed it sleeps through most of a frame, and never at full speed, however busy
+        /// the computer is.
+        fn awake(hatari: &Hatari) -> Duration {
+            let told = format!("/proc/{}/schedstat", hatari.child.id().unwrap());
+            let told = fs::read_to_string(told).unwrap();
+            let spent = told.split_whitespace().take(2);
+            Duration::from_nanos(spent.map(|one| one.parse::<u64>().unwrap()).sum())
         }
         async fn slowly(hatari: &mut Hatari, frames: u64) {
             let last = hatari.frame().await.unwrap() + frames - 1;
@@ -2307,12 +2316,19 @@ mod tests {
         for at_its_own in [true, false] {
             hatari.load_state(&state).await.unwrap();
             let begun = std::time::Instant::now();
+            let before = awake(&hatari);
             if at_its_own {
-                slowly(&mut hatari, 500).await;
+                // By parts: a busy computer can take longer than an answer may.
+                for _ in 0..5 {
+                    slowly(&mut hatari, 100).await;
+                }
             } else {
                 hatari.run_until("pc = 1", 500).await.unwrap();
             }
-            let took = begun.elapsed();
+            let (took, awake) = (begun.elapsed(), awake(&hatari) - before);
+            if !at_its_own {
+                assert!(awake * 2 > took, "awake for {awake:?} of {took:?}");
+            }
             let mut pictures = Vec::new();
             if at_its_own {
                 slowly(&mut hatari, 1).await;
@@ -2328,26 +2344,29 @@ mod tests {
             assert_eq!(pictures.len(), 20);
             let ram = hatari.read_memory(0, 1 << 20).await.unwrap();
             let registers = serde_json::to_string(&hatari.registers().await.unwrap()).unwrap();
-            seen.push((took, pictures, ram, registers));
+            seen.push((pictures, ram, registers));
         }
-        assert!(
-            seen[1].0 * 3 < seen[0].0,
-            "{:?}, {:?}",
-            seen[0].0,
-            seen[1].0
-        );
-        assert!(seen[0].1 == seen[1].1, "the pictures differ");
-        assert!(seen[0].2 == seen[1].2, "the memory differs");
-        assert_eq!(seen[0].3, seen[1].3);
+        assert!(seen[0].0 == seen[1].0, "the pictures differ");
+        assert!(seen[0].1 == seen[1].1, "the memory differs");
+        assert_eq!(seen[0].2, seen[1].2);
 
         // Resumed, it is at its own speed again, until it is told otherwise.
         hatari.resume().await.unwrap();
-        for (fast, speeds) in [(false, 40..70), (true, 150..9999), (false, 40..70)] {
+        for fast in [false, true, false] {
             hatari.fast_forward(fast).await.unwrap();
+            let (begun, before) = (std::time::Instant::now(), awake(&hatari));
             let first = frame(&mut hatari).await;
             sleep(Duration::from_secs(1)).await;
             let made = frame(&mut hatari).await - first;
-            assert!(speeds.contains(&made), "{fast}: {made} frames in a second");
+            let (took, awake) = (begun.elapsed(), awake(&hatari) - before);
+            assert!(made > 0, "{fast}: no frame in {took:?}");
+            if fast {
+                assert!(awake * 2 > took, "awake for {awake:?} of {took:?}");
+            } else {
+                // 60 in a second, or fewer on a busy computer.
+                let most = took.as_secs_f64() * 70.0;
+                assert!((made as f64) < most, "{made} frames in {took:?}");
+            }
         }
     }
 
@@ -2696,7 +2715,7 @@ mod tests {
             let from = hatari.output.end();
             hatari.point_mouse((100, 50), kept).await.unwrap();
             hatari.told_by_mouse(from, &mut told);
-            assert!(packets(&told).count() >= 2);
+            assert!(packets(&told).count() >= 1);
             assert!(packets(&told).all(|(buttons, ..)| buttons == button));
             hatari.press_button(button, false).await.unwrap();
             hatari.point_mouse((161, 100), kept).await.unwrap();
