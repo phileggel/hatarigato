@@ -547,3 +547,99 @@ fn the_code_that_ran_is_told_from_the_code_that_did_not() {
     }
     assert_eq!(kept("rom one"), kept("rom two"));
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn each_start_of_a_routine_with_a_name_is_kept_in_order() {
+    let held = tempfile::tempdir().unwrap();
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    fs::write(
+        held.path().join("names"),
+        "0 T main\n30 T called\n40 T jumped_to\n50 T never\n0 D waits\n",
+    )
+    .unwrap();
+    // The timer's vector starts it, for ever: it calls `called` twice, jumps to `jumped_to`,
+    // and goes back to `main` after some 45000 cycles. A frame has 160256.
+    let text = format!(
+        r#"local here = "{}/"
+        freeze()
+        write_memory(0x70000, "\x70\x00\x61\x2c\x4e\xb9\x00\x07\x00\x30\x4e\xf9\x00\x07\x00\x40")
+        write_memory(0x70030, "\x4e\x75")
+        write_memory(0x70040, "\x32\x3c\x0f\xa0\x4e\x71\x51\xc9\xff\xfe\x60\xb4")
+        write_memory(0x114, string.pack(">I4", 0x70000))
+        assert(run_until("pc = $70000", 50))
+        local loaded = load_symbols(here .. "names", 0x70000, 0x70044)
+        save_state(here .. "a.sav")
+        local one = capture_calls(here .. "one", 3)
+        load_state(here .. "a.sav")
+        capture_calls(here .. "two", 3)
+        return {{loaded, one, run_until("pc = called", 3), registers().pc}}"#,
+        held.path().display()
+    );
+    let done = server.call("script", json!({"script": text})).unwrap();
+    let kept = |name: &str| fs::read_to_string(held.path().join(name)).unwrap();
+    let (one, starts) = (kept("one"), &done["returned"][1]);
+    assert_eq!(done["returned"], json!([5, starts, true, 0x70030]));
+    assert_eq!(one, kept("two"));
+    assert_eq!(starts, one.lines().count());
+    for frame in 1..=3 {
+        let mark = format!("{frame} ");
+        let of_frame = one.lines().filter_map(|line| line.strip_prefix(&mark));
+        let mut names: Vec<&str> = of_frame.collect();
+        names.dedup();
+        let names = names.join(" ");
+        let turns = names.matches("main called jumped_to waits").count();
+        assert!((2..=4).contains(&turns), "{names}");
+        assert!(!names.contains("never"));
+    }
+    // The call and the jump to the same routine are each told.
+    assert!(one.contains("1 main\n1 called\n1 called\n1 jumped_to\n1 waits\n"));
+
+    // A file that is refused leaves the names there were.
+    fs::write(held.path().join("bad"), "10 T a\n10 T b\n").unwrap();
+    let request = json!({"file": held.path().join("bad")});
+    server.call("load_symbols", request).unwrap_err();
+    let request = json!({"condition": "pc = jumped_to", "frames": 3});
+    server.call("run_until", request).unwrap();
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_name_where_the_processor_stops_is_refused_and_a_loop_is_not() {
+    let held = tempfile::tempdir().unwrap();
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    // `waits` is `stop #$2300`, which Hatari tells again and again while the processor waits.
+    // `turns` is a branch to itself: each time is a start.
+    let programs = [("waits", "4e71 4e72 2300 60f8"), ("turns", "4e71 60fe")];
+    for (name, program) in programs {
+        fs::write(held.path().join("names"), format!("70002 T {name}\n")).unwrap();
+        let program = program.replace(' ', "");
+        let write = json!({"address": "0x70000", "bytes": program});
+        server.call("write_memory", write).unwrap();
+        let write = json!({"address": "0x70", "bytes": "00070000"});
+        server.call("write_memory", write).unwrap();
+        let run = json!({"condition": "pc = $70002", "frames": 5});
+        server.call("run_until", run).unwrap();
+        // The next interrupt only comes back.
+        let write = json!({"address": "0x70010", "bytes": "4e73"});
+        server.call("write_memory", write).unwrap();
+        let write = json!({"address": "0x70", "bytes": "00070010"});
+        server.call("write_memory", write).unwrap();
+        let request = json!({"file": held.path().join("names")});
+        server.call("load_symbols", request).unwrap();
+        let request = json!({"file": held.path().join(name), "frames": 2});
+        let done = server.call("capture_calls", request);
+        if name == "waits" {
+            let refused = done.unwrap_err();
+            assert!(
+                refused.contains("`waits` is a STOP instruction"),
+                "{refused}"
+            );
+        } else {
+            assert!(done.unwrap()["starts"].as_u64().unwrap() > 1000);
+        }
+    }
+}

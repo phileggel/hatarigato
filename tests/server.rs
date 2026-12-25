@@ -25,6 +25,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
         names,
         [
             "capture",
+            "capture_calls",
             "capture_code",
             "capture_frames",
             "capture_sound",
@@ -32,6 +33,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
             "hardware",
             "insert_floppy",
             "load_state",
+            "load_symbols",
             "mouse_button",
             "move_mouse",
             "point_mouse",
