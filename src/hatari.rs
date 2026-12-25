@@ -266,7 +266,7 @@ pub struct Hatari {
     pub frozen: bool,
     marker: u32,
     /// Whether it runs as fast as the computer allows once resumed.
-    fast: bool,
+    pub fast: bool,
     /// The names of the routines, by address.
     symbols: BTreeMap<u32, String>,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -487,12 +487,13 @@ impl Hatari {
 
     /// Let the frozen machine run again.
     pub async fn resume(&mut self) -> Result<(), String> {
-        self.go_fast(self.fast).await?;
         let marker = self.marker();
         let from = self.output.end();
+        // By the fifo, where a speed told before can still wait to be read.
+        let speed = format!("hatari-debug {}", speed(self.fast));
         // The fifo is read by the running machine alone: its answer says that it runs.
-        let asked =
-            self.write("c").await && self.send(&format!("hatari-debug e {marker}")) == Ok(true);
+        let asked = self.write("c").await
+            && self.send(&format!("{speed}\nhatari-debug e {marker}")) == Ok(true);
         self.answered(asked, from, marker).await?;
         self.frozen = false;
         Ok(())
@@ -506,13 +507,6 @@ impl Hatari {
             self.tell(&format!("hatari-debug {}", speed(on))).await?;
         }
         Ok(())
-    }
-
-    /// Have the frozen machine run as fast as the computer allows, or at its own speed. Hatari
-    /// then only leaves out its wait between two frames: the machine is the same.
-    async fn go_fast(&mut self, fast: bool) -> Result<(), String> {
-        // Told each time: it can be changed by hand, from the window.
-        self.ask(speed(fast)).await.map(drop)
     }
 
     /// Let the frozen machine run until a condition is met, or for so many frames, and say
@@ -544,7 +538,8 @@ impl Hatari {
     }
 
     async fn run(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
-        self.go_fast(true).await?;
+        // Hatari only leaves out its wait between two frames: the machine is the same.
+        self.ask(speed(true)).await?;
         // The breakpoints are numbered from 1, once none is left.
         self.ask("b all").await?;
         let command = format!("b {condition} :once");
@@ -1032,6 +1027,21 @@ impl Hatari {
 
     /// Press a key of the running machine, hold it for a few frames, and release it.
     pub async fn press_key(&mut self, scancode: u8) -> Result<(), String> {
+        self.hold_back(true).await?;
+        let done = self.key(scancode).await;
+        done.and(self.hold_back(false).await)
+    }
+
+    /// Keep a fast machine at its own speed for as long as a key or a button is held, or let it
+    /// go fast again: the time that a call takes would be too many of its frames.
+    async fn hold_back(&mut self, held: bool) -> Result<(), String> {
+        if self.fast && !self.frozen {
+            self.tell(&format!("hatari-debug {}", speed(!held))).await?;
+        }
+        Ok(())
+    }
+
+    async fn key(&mut self, scancode: u8) -> Result<(), String> {
         // In hexadecimal: a lone digit would be the character.
         let down = self
             .tell(&format!("hatari-event keydown {scancode:#04x}"))
@@ -1146,6 +1156,7 @@ impl Hatari {
     pub async fn click(&mut self, button: u8) -> Result<(), String> {
         self.can_push(button, true)?;
         let mouse = Arc::new(self.mouse().await?);
+        self.hold_back(true).await?;
         self.trace(Some(MOUSE)).await?;
         let mut done = self.push(&mouse, button, true).await;
         if done.is_ok() {
@@ -1158,7 +1169,7 @@ impl Hatari {
         }
         // A machine that is gone or was frozen by hand is told first.
         self.trace(None).await?;
-        done
+        done.and(self.hold_back(false).await)
     }
 
     /// Press or release a button of the running machine's mouse.
@@ -2639,7 +2650,17 @@ mod tests {
         hatari.fast_forward(true).await.unwrap();
         for to in [(10, 20), (161, 100)] {
             hatari.point_mouse(to, kept).await.unwrap();
+            let from = hatari.output.end();
             hatari.click(LEFT).await.unwrap();
+            // No longer than at its own speed.
+            let told = hatari.output.since(from);
+            let frame = |head: &str| -> u64 {
+                let line = told.lines().find(|line| line.contains(head)).unwrap();
+                let frame = line.split("VBL=").nth(1).unwrap();
+                frame.split(' ').next().unwrap().parse().unwrap()
+            };
+            let held = frame("tx tsr=0xf8") - frame("tx tsr=0xfa");
+            assert!((5..=15).contains(&held), "held for {held} frames");
         }
         hatari.fast_forward(false).await.unwrap();
         let refused = hatari.point_mouse((320, 0), kept).await.unwrap_err();

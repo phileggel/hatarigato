@@ -672,8 +672,8 @@ impl Hatarigato {
 
     /// Have the machine run as fast as this computer allows, some ten times faster, such as while
     /// it loads from a floppy, or at its own speed again. It holds until the next call, or the end
-    /// of the session. A frozen machine does so once it is resumed. The keys and the mouse still
-    /// reach it, but its program then has less time between two of them. `run_until` and the
+    /// of the session. A frozen machine does so once it is resumed. A key and a click are held at
+    /// its own speed all the same. `run_until` and the
     /// captures always run it fast.
     #[tool]
     async fn fast_forward(
@@ -968,7 +968,7 @@ impl Hatarigato {
     /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too
     /// long, too much memory, more than 10000 calls, 1000 of them for the keys and the mouse and
     /// 100 that write a file, or more than 65535 frames is stopped. What it did to the machine
-    /// stays, and so do its files. Cancelled, it releases the buttons it left down. It returns at
+    /// stays, and so do its files. Cancelled, it releases the buttons it left down and gives back the speed there was. It returns at
     /// most 1 MiB, and no table or function where a text is needed.
     #[tool]
     async fn script(

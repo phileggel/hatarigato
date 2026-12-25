@@ -84,7 +84,10 @@ pub async fn run(
     context: &RequestContext<RoleServer>,
 ) -> Result<Value, String> {
     up(session).await?;
-    let held = session.as_ref().unwrap().held;
+    let (held, fast) = {
+        let hatari = session.as_ref().unwrap();
+        (hatari.held, hatari.fast)
+    };
     let broken = |why: io::Error| format!("the script has no process: {why}");
     let mut child = Command::new("/proc/self/exe")
         .arg(ARGUMENT)
@@ -132,10 +135,13 @@ pub async fn run(
     }
     .await;
     let _ = child.kill().await;
-    // Nobody is told that the script left a button down, even one that ended just before.
+    // Nobody is told that the script left a button down, or the machine at another speed, even
+    // one that ended just before.
     let mut released = Ok(());
     if context.ct.is_cancelled() && up(session).await.is_ok() {
-        released = session.as_mut().unwrap().release(held).await;
+        let hatari = session.as_mut().unwrap();
+        released = hatari.release(held).await;
+        released = released.and(hatari.fast_forward(fast).await);
         released = over(session, released);
     }
     let why = match released.and(done) {
@@ -415,7 +421,14 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
 
     give(&lua, "freeze", |_, ()| ask(Said::Freeze).map(drop))?;
     give(&lua, "resume", |_, ()| ask(Said::Resume).map(drop))?;
-    give(&lua, "fast_forward", |_, on| {
+    give(&lua, "fast_forward", |_, on: LuaValue| {
+        // Lua would take anything but nil for true.
+        let LuaValue::Boolean(on) = on else {
+            return Err(Error::runtime(format!(
+                "fast_forward takes true or false, and this is of type {}",
+                on.type_name()
+            )));
+        };
         ask(Said::FastForward(on)).map(drop)
     })?;
     give(&lua, "run_until", |_, (condition, frames)| {
