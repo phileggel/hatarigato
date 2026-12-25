@@ -139,7 +139,7 @@ struct RunRequest {
     /// `( $4ba ).l > 1000 && d0 = 1`, or `( $4ba ).l ! ( $4ba ).l` for a value that changes.
     /// Left out, the machine runs for all the frames.
     #[serde(default, deserialize_with = "given")]
-    #[schemars(with = "String")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
     condition: Option<String>,
     /// How many frames of the machine to run at most, 1 to 65535. An ST shows 50 a second,
     /// 60 or 71 in some modes.
