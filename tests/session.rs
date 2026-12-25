@@ -1616,3 +1616,36 @@ fn a_debugger_opened_by_hand_as_a_key_is_pressed_costs_no_session() {
     server.call("registers", json!({})).unwrap();
     server.call("resume", json!({})).unwrap();
 }
+
+#[test]
+fn the_mouse_is_refused_where_it_cannot_be_moved() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    let to = |x: i32| json!({"x": x, "y": 0});
+    let kept = json!({"x": 1, "y": 1, "x_address": "0x70000", "y_address": "0x70002"});
+    let click = |button: &str| json!({"button": button, "action": "click"});
+    let calls = [
+        ("move_mouse", to(1)),
+        ("point_mouse", kept),
+        ("mouse_button", click("left")),
+    ];
+    for (tool, call) in &calls {
+        let refused = server.call(tool, call.clone()).unwrap_err();
+        assert_eq!(refused, "no session is up");
+    }
+    server.call("start", hatari.request()).unwrap();
+    for (tool, call) in &calls {
+        let refused = server.call(tool, call.clone()).unwrap_err();
+        assert!(refused.contains("this session has none"), "{refused}");
+    }
+    for far in [3201, i32::MIN] {
+        let refused = server.call("move_mouse", to(far)).unwrap_err();
+        assert_eq!(refused, "a move is of 3200 pixels at most each way");
+    }
+    server.call("mouse_button", click("middle")).unwrap_err();
+    server.call("freeze", json!({})).unwrap();
+    for (tool, call) in &calls {
+        let refused = server.call(tool, call.clone()).unwrap_err();
+        assert!(refused.contains("the machine is frozen"), "{refused}");
+    }
+}
