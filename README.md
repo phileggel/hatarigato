@@ -81,7 +81,8 @@ A scenario kept as a Lua file runs again by one command, with no agent and no MC
 It starts the machine, runs the script, writes what it returns to the standard output as one
 line of JSON, and stops the machine. The exit code is 0 when the script ends well. When it is
 refused, stopped or fails, the exit code is another one, and the reason is on the standard
-error. Interrupted, it takes Hatari with it.
+error. When Hatari falls after the last call of the script, what it returned is written, and the
+exit code is not 0. Interrupted, the command takes Hatari with it.
 
 The machine is set as `start` sets it, with the same defaults: `--tos`, which is needed,
 `--floppy`, `--program`, `--machine`, `--memory-kib` and `--window`. The name of the script

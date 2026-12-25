@@ -3221,8 +3221,12 @@ fn a_hatari_that_falls_after_the_last_call_of_a_command_is_told() {
         told.starts_with("Hatari ended on its own: signal 11"),
         "{told}"
     );
-    // The script ended well all the same.
-    assert_eq!((done.status.code(), &*done.stdout), (Some(0), &b"1\n"[..]));
+    // What the script returned is right all the same.
+    assert_eq!((done.status.code(), &*done.stdout), (Some(1), &b"1\n"[..]));
+    // So is one that falls as it is told to quit.
+    let hatari = False::new(SOUND, "kill -SEGV $$");
+    let done = self::command(&hatari, "return 1", &[]).output().unwrap();
+    assert_eq!((done.status.code(), &*done.stdout), (Some(1), &b"1\n"[..]));
 }
 
 #[test]
