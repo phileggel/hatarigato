@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -1371,7 +1372,7 @@ fn a_script_that_fails_says_at_which_line_and_why() {
             "\nreturn x.y",
             "script:2: attempt to index a nil value (global 'x')",
         ),
-        ("\n\nreturn (", "script:3: unexpected symbol near <eof>"),
+        ("\n\nreturn (", "script:3: unexpected symbol near '+'"),
         ("\nfreeze()", "script:2: the machine is frozen"),
         (
             "local function f()\nreturn 1 end\nreturn f() + read_memory(0xa00000, 2)",
@@ -2910,4 +2911,243 @@ fn the_machine_runs_for_so_many_frames_with_no_condition() {
     assert!(refused.contains("invalid type: null"), "{refused}");
     server.call("run_until", json!({"frames": 0})).unwrap_err();
     assert_eq!(breaks(), told.repeat(2));
+}
+
+/// The command `run`, with a file for its script. What goes before the file is given.
+fn command(hatari: &False, text: &str, settings: &[&str]) -> Command {
+    let file = hatari.path("scenario.lua");
+    fs::write(&file, text).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hatarigato"));
+    command
+        .env("HATARI", hatari.path("hatari"))
+        .env("TMPDIR", hatari.path(""))
+        .arg("run")
+        .args(["--tos", &hatari.path("tos.img"), "--window", "false"])
+        .args(settings)
+        .arg(file)
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn a_script_runs_from_its_file_by_the_command_as_by_the_tool() {
+    let hatari = False::sound();
+    let text = "freeze()\nwrite_memory(0x70000, 'ab')\n\
+                return {held = read_memory(0x70000, 2), pc = registers().pc, half = 0.5}";
+    let done = command(&hatari, text, &[]).output().unwrap();
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert_eq!((done.status.code(), &*told), (Some(0), ""));
+    let written = String::from_utf8(done.stdout).unwrap();
+    assert_eq!(written, "{\"half\":0.5,\"held\":\"ab\",\"pc\":16540348}\n");
+    assert_eq!(hatari.sessions(), 0);
+
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let file = json!({"file": hatari.path("scenario.lua")});
+    let by_file = server.call("script", file).unwrap();
+    server.call("resume", json!({})).unwrap();
+    let by_text = server.call("script", json!({"script": text})).unwrap();
+    assert_eq!(by_file, by_text);
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(by_file["returned"], written);
+}
+
+#[test]
+fn the_command_starts_the_machine_it_is_asked_for() {
+    let asked = "echo \"$@\" > \"$0.asked\"";
+    let hatari = False::with(SOUND, asked, "exit 0");
+    let disk = hatari.path("disk.st");
+    let settings = [
+        "--machine",
+        "megaste",
+        "--memory-kib",
+        "2048",
+        "--floppy",
+        &disk,
+    ];
+    let done = command(&hatari, "", &settings).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(done.stdout, b"null\n");
+    let asked = fs::read_to_string(hatari.path("hatari.asked")).unwrap();
+    for sign in ["--machine megaste ", "--memsize 2048 ", "/disk.st"] {
+        assert!(asked.contains(sign), "{sign}: {asked}");
+    }
+    let done = command(&hatari, "", &[]).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let asked = fs::read_to_string(hatari.path("hatari.asked")).unwrap();
+    for sign in ["--machine st ", "--memsize 1024 "] {
+        assert!(asked.contains(sign), "{sign}: {asked}");
+    }
+    assert!(!asked.contains("--disk-a"), "{asked}");
+}
+
+#[test]
+fn a_script_that_does_not_end_well_fails_the_command_with_the_reason() {
+    let hatari = False::sound();
+    for (text, why) in [
+        ("freeze()\nerror('no luck')", "script:2: no luck\n"),
+        ("\nregisters()", "script:2: the machine is running\n"),
+        ("return +", "script:1: unexpected symbol near '+'\n"),
+        (
+            "\nwhile true do end",
+            "script:2: the script takes too long\n",
+        ),
+    ] {
+        let done = command(&hatari, text, &[]).output().unwrap();
+        assert_eq!(done.status.code(), Some(1), "{text}");
+        assert_eq!(String::from_utf8(done.stderr).unwrap(), why, "{text}");
+        assert!(done.stdout.is_empty(), "{text}");
+        assert_eq!(hatari.sessions(), 0);
+    }
+    let falls = False::with(SOUND, "registers() { kill -SEGV $$; }", "exit 0");
+    let done = command(&falls, "freeze() registers()", &[]).output();
+    let done = done.unwrap();
+    assert_eq!(done.status.code(), Some(1));
+    let told = String::from_utf8(done.stderr).unwrap();
+    let why = "script:1: Hatari ended on its own: signal 11";
+    assert!(told.starts_with(why), "{told}");
+    // What it returned is written, or the command fails.
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let done = command(&hatari, "return 1", &[]).stdout(full).output();
+    let done = done.unwrap();
+    assert_eq!(done.status.code(), Some(1));
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert!(told.starts_with("nothing was written: "), "{told}");
+}
+
+#[test]
+fn the_command_refuses_what_it_cannot_run_before_hatari_starts() {
+    let hatari = False::with(SOUND, "touch \"$0.started\"", "exit 0");
+    let latin = hatari.path("latin.lua");
+    fs::write(&latin, b"return '\xe9'").unwrap();
+    let absent = hatari.path("absent.lua");
+    let folder = hatari.path("");
+    let (tos, lua) = (hatari.path("tos.img"), hatari.path("scenario.lua"));
+    fs::write(&lua, "return 1").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "no script is named\nusage: "),
+        (&["--tos", &tos], "no script is named\nusage: "),
+        (&["--tos"], "--tos has no value\nusage: "),
+        (&[&lua], "missing field `tos`\nusage: "),
+        (&["--tos", &tos, "--rom", "x", &lua], "unknown field `rom`"),
+        (
+            &["--tos", &tos, "--tos", &tos, &lua],
+            "--tos is given twice\nusage: ",
+        ),
+        (
+            &["--window", "no", &lua],
+            "--window: no is no value for it\nusage: ",
+        ),
+        (
+            &["--memory-kib", "1M", &lua],
+            "--memory-kib: 1M is no value for it\nusage: ",
+        ),
+        (
+            &["--tos", &tos, "--machine", "amiga", &lua],
+            "unknown variant `amiga`",
+        ),
+        (
+            &["--tos", &tos, "--memory-kib", "14", &lua],
+            "memory_kib: 14 KiB is no size",
+        ),
+        (
+            &["--tos", &tos, &lua, "--window"],
+            "--window: nothing goes after the script\nusage: ",
+        ),
+        (
+            &["--tos", &tos, &absent],
+            &format!("{absent}: No such file"),
+        ),
+        (&["--tos", &tos, &folder], &format!("{folder}: not a file")),
+        (
+            &["--tos", &tos, &latin],
+            &format!("{latin}: stream did not contain valid UTF-8"),
+        ),
+    ];
+    for (given, why) in cases {
+        let done = Command::new(env!("CARGO_BIN_EXE_hatarigato"))
+            .env("HATARI", hatari.path("hatari"))
+            .arg("run")
+            .args(*given)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(done.status.code(), Some(1), "{given:?}");
+        let told = String::from_utf8(done.stderr).unwrap();
+        assert!(told.starts_with(why), "{given:?}: {told}");
+        assert!(done.stdout.is_empty(), "{given:?}");
+    }
+    assert!(!Path::new(&hatari.path("hatari.started")).exists());
+}
+
+#[test]
+fn an_interrupted_command_leaves_nothing() {
+    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
+        for text in ["while true do end", "freeze() run_until('pc = 0', 9)"] {
+            let mut child = command(&hatari, text, &[])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            let held = loop {
+                let held = children(child.id());
+                if held.len() == 2 {
+                    break held;
+                }
+                assert!(started.elapsed() < common::LIMIT, "no script runs");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let why = match signal {
+                // Whoever reads the answer is gone.
+                libc::SIGPIPE => {
+                    drop(child.stdout.take());
+                    "no longer reads"
+                }
+                _ => {
+                    // SAFETY: the child is not reaped yet, so its pid is still its own.
+                    unsafe { libc::kill(child.id() as i32, signal) };
+                    "ended by SIG"
+                }
+            };
+            let done = child.wait_with_output().unwrap();
+            assert_eq!(done.status.code(), Some(1), "{text}");
+            let told = String::from_utf8(done.stderr).unwrap();
+            assert!(told.contains(why), "{told}");
+            assert!(held.into_iter().all(gone), "{text}");
+            assert_eq!(hatari.sessions(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_script_is_given_as_a_text_or_as_a_file_and_not_both() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let (lua, latin) = (hatari.path("a.lua"), hatari.path("latin.lua"));
+    fs::write(&lua, "return 1").unwrap();
+    fs::write(&latin, b"return '\xe9'").unwrap();
+    let absent = hatari.path("absent.lua");
+    for (given, why) in [
+        (
+            json!({"script": "return 1", "file": lua}),
+            "script and file are both given",
+        ),
+        (json!({}), "neither script nor file is given"),
+        (json!({"file": absent}), &*format!("{absent}: No such file")),
+        (
+            json!({"file": latin}),
+            &*format!("{latin}: stream did not contain valid UTF-8"),
+        ),
+    ] {
+        let refused = server.call("script", given).unwrap_err();
+        assert!(refused.starts_with(why), "{refused}");
+    }
+    let done = server.call("script", json!({"file": lua})).unwrap();
+    assert_eq!(done, json!({"returned": 1}));
+    // It is read again at each call.
+    fs::write(&lua, "\nerror('changed')").unwrap();
+    let refused = server.call("script", json!({"file": lua})).unwrap_err();
+    assert_eq!(refused, "script:2: changed\nThe machine is frozen.");
 }

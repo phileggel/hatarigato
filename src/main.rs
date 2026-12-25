@@ -1,6 +1,7 @@
 mod floppy;
 mod hatari;
 mod mouse;
+mod run;
 mod screen;
 mod script;
 
@@ -23,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -197,8 +199,14 @@ struct FloppyRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScriptRequest {
-    /// The text of the script.
-    script: String,
+    /// The text of the script. Give this or `file`, and not both.
+    #[serde(default, deserialize_with = "given")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    script: Option<String>,
+    /// Path of a file that holds the script, read at each call.
+    #[serde(default, deserialize_with = "given")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -483,16 +491,32 @@ async fn expect(session: &mut Option<Hatari>, frozen: bool) -> Result<(), String
     }
 }
 
+async fn started(request: StartRequest) -> Result<Hatari, String> {
+    // Hatari reads 14 and less as MiB.
+    if request.memory_kib <= 14 {
+        return Err(format!("memory_kib: {} KiB is no size", request.memory_kib));
+    }
+    let settings = Settings {
+        tos: request.tos,
+        floppy: request.floppy,
+        program: request.program,
+        machine: request.machine,
+        memory_kib: request.memory_kib,
+        window: request.window,
+    };
+    Hatari::start(&settings).await
+}
+
 async fn run_until(
     hatari: &mut Hatari,
     condition: Option<&str>,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<bool, String> {
     tokio::select! {
         done = hatari.run_until(condition.unwrap_or(hatari::NEVER), frames) => done,
         // The machine is left as it was found: frozen.
-        () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
     }
 }
 
@@ -528,11 +552,11 @@ async fn mouse_button(hatari: &mut Hatari, button: &Button, action: &Action) -> 
 async fn insert_floppy(
     hatari: &mut Hatari,
     file: &Path,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<(), String> {
     let tried = tokio::select! {
         tried = hatari.tried(file) => tried?,
-        () = context.ct.cancelled() => return Err("cancelled".into()),
+        () = cancelled.cancelled() => return Err("cancelled".into()),
     };
     hatari.insert_floppy(&tried).await
 }
@@ -541,7 +565,7 @@ async fn capture_frames(
     hatari: &mut Hatari,
     folder: &Path,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<Vec<Shown>, String> {
     if !(1..=CAPTURED).contains(&frames) {
         return Err(format!("frames: 1 to {CAPTURED} are captured"));
@@ -549,7 +573,7 @@ async fn capture_frames(
     let mut folder = Folder::new(folder)?;
     let shown = tokio::select! {
         done = hatari.capture_frames(frames) => done?,
-        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
     };
     let name = |first: u16| format!("{first:04}.png");
     for one in &shown {
@@ -569,7 +593,7 @@ async fn capture_sound(
     hatari: &mut Hatari,
     file: &Path,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<usize, String> {
     if frames == 0 {
         return Err("frames: 0 leaves the machine no time to play".into());
@@ -577,7 +601,7 @@ async fn capture_sound(
     writable(file)?;
     let sounds = tokio::select! {
         done = hatari.capture_sound(frames) => done?,
-        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
     };
     keep(file, sounds.as_bytes())?;
     Ok(sounds.lines().count())
@@ -588,7 +612,7 @@ async fn capture_calls(
     hatari: &mut Hatari,
     file: &Path,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<usize, String> {
     if frames == 0 {
         return Err("frames: 0 leaves the machine no time to run".into());
@@ -596,7 +620,7 @@ async fn capture_calls(
     writable(file)?;
     let calls = tokio::select! {
         done = hatari.capture_calls(frames) => done?,
-        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
     };
     keep(file, calls.as_bytes())?;
     Ok(calls.lines().count())
@@ -609,7 +633,7 @@ async fn capture_changes(
     address: u32,
     size: usize,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<usize, String> {
     if frames == 0 {
         return Err("frames: 0 leaves the machine no time to run".into());
@@ -617,7 +641,7 @@ async fn capture_changes(
     writable(file)?;
     let changes = tokio::select! {
         done = hatari.capture_changes(address, size, frames) => done?,
-        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
     };
     keep(file, changes.as_bytes())?;
     Ok(changes.lines().count())
@@ -630,7 +654,7 @@ async fn capture_code(
     address: u32,
     length: usize,
     frames: u16,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<usize, String> {
     if frames == 0 {
         return Err("frames: 0 leaves the machine no time to run".into());
@@ -640,7 +664,7 @@ async fn capture_code(
     let part = address..address + length as u32;
     let ran = tokio::select! {
         done = hatari.capture_code(part, frames) => done?,
-        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+        () = cancelled.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
     };
     let lines = ran
         .iter()
@@ -675,28 +699,17 @@ impl Hatarigato {
             }
             return Err("a session is already up: stop it first".into());
         }
-        // Hatari reads 14 and less as MiB.
-        if request.memory_kib <= 14 {
-            return Err(format!("memory_kib: {} KiB is no size", request.memory_kib));
-        }
-        let settings = Settings {
-            tos: request.tos,
-            floppy: request.floppy,
-            program: request.program,
-            machine: request.machine,
-            memory_kib: request.memory_kib,
-            window: request.window,
-        };
+        let (machine, memory_kib, window) = (request.machine, request.memory_kib, request.window);
         let hatari = tokio::select! {
-            started = Hatari::start(&settings) => started?,
+            started = started(request) => started?,
             // Nobody will be told of this session: none is left.
             () = context.ct.cancelled() => return Err("cancelled".into()),
         };
         let started = Started {
             hatari: hatari.version.clone(),
-            machine: request.machine,
-            memory_kib: request.memory_kib,
-            window: request.window,
+            machine,
+            memory_kib,
+            window,
         };
         *session = Some(hatari);
         Ok(Json(started))
@@ -781,7 +794,7 @@ impl Hatarigato {
             hatari,
             request.condition.as_deref(),
             request.frames,
-            &context,
+            &context.ct,
         )
         .await;
         let met = over(&mut session, done)?;
@@ -821,7 +834,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
-        let done = capture_frames(hatari, &request.folder, request.frames, &context).await;
+        let done = capture_frames(hatari, &request.folder, request.frames, &context.ct).await;
         Ok(Json(Pictures {
             pictures: over(&mut session, done)?,
             state: State::Frozen,
@@ -844,7 +857,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
-        let done = capture_sound(hatari, &request.file, request.frames, &context).await;
+        let done = capture_sound(hatari, &request.file, request.frames, &context.ct).await;
         Ok(Json(Sounds {
             writes: over(&mut session, done)?,
             file: request.file,
@@ -871,7 +884,7 @@ impl Hatarigato {
         let address = address(&request.address)?;
         let (file, length, frames) = (&request.file, request.length, request.frames);
         let hatari = session.as_mut().unwrap();
-        let done = capture_code(hatari, file, address, length, frames, &context).await;
+        let done = capture_code(hatari, file, address, length, frames, &context.ct).await;
         Ok(Json(Code {
             ranges: over(&mut session, done)?,
             file: request.file,
@@ -923,7 +936,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
-        let done = capture_calls(hatari, &request.file, request.frames, &context).await;
+        let done = capture_calls(hatari, &request.file, request.frames, &context.ct).await;
         Ok(Json(Calls {
             starts: over(&mut session, done)?,
             file: request.file,
@@ -953,7 +966,8 @@ impl Hatarigato {
         expect(&mut session, true).await?;
         let hatari = session.as_mut().unwrap();
         let (file, at) = (&request.file, address(&request.address)?);
-        let done = capture_changes(hatari, file, at, request.size, request.frames, &context).await;
+        let done =
+            capture_changes(hatari, file, at, request.size, request.frames, &context.ct).await;
         Ok(Json(Changes {
             changes: over(&mut session, done)?,
             file: request.file,
@@ -1035,7 +1049,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         up(&mut session).await?;
         let hatari = session.as_mut().unwrap();
-        let done = insert_floppy(hatari, &request.file, &context).await;
+        let done = insert_floppy(hatari, &request.file, &context.ct).await;
         over(&mut session, done)?;
         let frozen = session.as_ref().unwrap().frozen;
         Ok(Json(Kept {
@@ -1049,7 +1063,7 @@ impl Hatarigato {
     }
 
     /// Run a Lua 5.4 script on the session, in one call, and answer what it returns: a value, a
-    /// list, or a table with names for keys.
+    /// list, or a table with names for keys. It is given as a text, or by the path of its file.
     ///
     /// It has `freeze()`, `resume()`, `registers()`, `hardware()`, `run_until(condition,
     /// frames)`, `read_memory(address, length)`, `write_memory(address, bytes)` and
@@ -1087,9 +1101,21 @@ impl Hatarigato {
         Parameters(request): Parameters<ScriptRequest>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<Returned>, String> {
+        let text = match (request.script, request.file) {
+            (Some(text), None) => text,
+            (None, Some(file)) => script::text(Path::new(&file))?,
+            (Some(_), Some(_)) => return Err("script and file are both given".into()),
+            (None, None) => return Err("neither script nor file is given".into()),
+        };
         let mut session = self.session.lock().await;
-        let returned = script::run(&mut session, &request.script, &context).await?;
-        Ok(Json(Returned { returned }))
+        match script::run(&mut session, &text, &context.ct).await {
+            Ok(returned) => Ok(Json(Returned { returned })),
+            Err(why) => Err(match &*session {
+                None => why,
+                Some(hatari) if hatari.frozen => format!("{why}\nThe machine is frozen."),
+                Some(_) => format!("{why}\nThe machine is running."),
+            }),
+        }
     }
 
     /// Capture the screen of the frozen machine as a PNG of 320x200 pixels, in low resolution on
@@ -1252,9 +1278,14 @@ impl ServerHandler for Hatarigato {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some(script::ARGUMENT) {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == script::ARGUMENT)
+    {
         script::process();
     }
+    let mut given = std::env::args_os().skip(1);
+    let runs = given.next().is_some_and(|first| first == run::ARGUMENT);
     log();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1262,9 +1293,11 @@ fn main() -> ExitCode {
         .expect("a runtime needs nothing that can be missing");
     let ended = runtime.block_on(async {
         tokio::select! {
-            ended = serve() => ended,
+            ended = async {
+                if runs { run::run(given).await.map_err(Into::into) } else { serve().await }
+            } => ended,
             why = told_to_end() => Err(why.into()),
-            () = nobody_reads() => Err("the client no longer reads the answers".into()),
+            () = nobody_reads() => Err("whoever started this no longer reads the answers".into()),
         }
     });
     // The session goes with the tasks that hold it. Dropped, the runtime would first wait

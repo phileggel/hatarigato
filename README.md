@@ -33,7 +33,7 @@ time, and running to be given a key or the mouse.
 | `freeze`, `resume` | stop the machine between two instructions, and let it go on |
 | `fast_forward` | run some ten times faster than real time, or at the machine's own speed again |
 | `insert_floppy` | change the floppy; the image file is never changed |
-| `script` | make many of these calls in one, from a Lua script: [its functions and its limits](docs/lua.md) |
+| `script` | make many of these calls in one, from a Lua script, given as a text or as a file: [its functions and its limits](docs/lua.md) |
 
 ### Machine
 
@@ -71,6 +71,27 @@ It knows Hatari and the Atari ST, and no game.
 An answer is a fact, in a fixed form: what was read or done, and the same bytes for the
 same call on the same frozen machine. What cannot be established is refused, with the
 reason.
+
+## Keep a script and run it
+
+A scenario kept as a Lua file runs again by one command, with no agent and no MCP client:
+
+    hatarigato run --tos etos192us.img --floppy disk.st --window false scenario.lua
+
+It starts the machine, runs the script, writes what it returns to the standard output as one
+line of JSON, and stops the machine. The exit code is 0 when the script ends well. When it is
+refused, stopped or fails, the exit code is another one, and the reason is on the standard
+error. Interrupted, it takes Hatari with it.
+
+The machine is set as `start` sets it, with the same defaults: `--tos`, which is needed,
+`--floppy`, `--program`, `--machine`, `--memory-kib` and `--window`. The name of the script
+comes last.
+
+The machine has just started when the script begins, and it is running. So a kept script
+often begins with `freeze()`, then `load_state` for a state that is kept beside it. A file
+that it writes must not be there yet: a new run needs those of the last one moved away.
+
+In an open session, the tool `script` takes the path of the same file.
 
 ## Requirements
 

@@ -2265,7 +2265,7 @@ fn kind(state: &[u8]) -> Result<(String, PathBuf), String> {
 }
 
 /// The absolute path of a file that is there and can be read.
-fn readable(file: &Path) -> Result<PathBuf, String> {
+pub fn readable(file: &Path) -> Result<PathBuf, String> {
     let refused = |why| format!("{}: {why}", file.display());
     // Asked before it is opened: opening a named pipe waits for its writer.
     if !fs::metadata(file).map_err(refused)?.is_file() {
