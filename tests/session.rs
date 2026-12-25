@@ -3221,8 +3221,12 @@ fn a_hatari_that_falls_after_the_last_call_of_a_command_is_told() {
         told.starts_with("Hatari ended on its own: signal 11"),
         "{told}"
     );
-    // The script ended well all the same.
-    assert_eq!((done.status.code(), &*done.stdout), (Some(0), &b"1\n"[..]));
+    // What the script returned is right all the same.
+    assert_eq!((done.status.code(), &*done.stdout), (Some(1), &b"1\n"[..]));
+    // So is one that falls as it is told to quit.
+    let hatari = False::new(SOUND, "kill -SEGV $$");
+    let done = self::command(&hatari, "return 1", &[]).output().unwrap();
+    assert_eq!((done.status.code(), &*done.stdout), (Some(1), &b"1\n"[..]));
 }
 
 #[test]
@@ -3328,4 +3332,32 @@ fn a_value_refused_once_hatari_fell_does_not_hide_it() {
         "{refused}"
     );
     assert!(!refused.contains("The machine is"), "{refused}");
+}
+
+#[test]
+fn a_hatari_that_falls_slowly_as_it_quits_is_told() {
+    // It is told to end again meanwhile, and falls all the same.
+    let hatari = False::new(SOUND, "trap '' TERM; sleep 6; kill -SEGV $$");
+    let done = command(&hatari, "return 1", &[]).output().unwrap();
+    assert_eq!((done.status.code(), &*done.stdout), (Some(1), &b"1\n"[..]));
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert!(
+        told.starts_with("Hatari ended on its own: signal 11"),
+        "{told}"
+    );
+}
+
+#[test]
+fn a_hatari_that_fell_is_told_when_the_answer_is_not_written() {
+    let hatari = False::new(SOUND, "kill -SEGV $$");
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let done = command(&hatari, "return 1", &[]).stdout(full).output();
+    let done = done.unwrap();
+    assert_eq!(done.status.code(), Some(1));
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert!(
+        told.starts_with("Hatari ended on its own: signal 11"),
+        "{told}"
+    );
+    assert!(told.contains("the answer was not written: "), "{told}");
 }

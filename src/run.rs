@@ -23,7 +23,6 @@ pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
     let text = script::text(&file)?;
     let mut session = Some(started(request).await?);
     let done = script::run(&mut session, &text, &values, &CancellationToken::new()).await;
-    // A Hatari that fell since the last call is told, and the script ended well all the same.
     let mut fell = None;
     if let Some(hatari) = &mut session {
         fell = hatari.died().await;
@@ -32,14 +31,19 @@ pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
         }
     }
     let value = done?;
-    if let Some(why) = fell {
+    // Told first: the answer may never be read.
+    if let Some(why) = &fell {
         eprintln!("{why}");
     }
     // It waits for whoever reads it, and a signal is still to be heard meanwhile.
     spawn_blocking(move || writeln!(io::stdout(), "{value}"))
         .await
         .map_err(|why| why.to_string())?
-        .map_err(|why| format!("the answer was not written: {why}"))
+        .map_err(|why| format!("the answer was not written: {why}"))?;
+    match fell {
+        Some(_) => Err("the script ended well, and Hatari did not".into()),
+        None => Ok(()),
+    }
 }
 
 /// The machine, as the tool `start` is asked for it, the file of the script, and what the script
