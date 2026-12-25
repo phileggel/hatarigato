@@ -1649,3 +1649,68 @@ fn the_mouse_is_refused_where_it_cannot_be_moved() {
         assert!(refused.contains("the machine is frozen"), "{refused}");
     }
 }
+
+#[test]
+fn successive_frames_are_kept_in_an_empty_folder_only() {
+    // The screen changes as the third frame ends.
+    let changes = "hit() {
+            turn=$((${turn:-0} + 1))
+            [ $turn = 4 ] && printf 'a' | dd of=mem bs=1 conv=notrunc 2>&1
+            echo '2. CPU breakpoint condition(s) matched 1 times.'
+        }";
+    let hatari = False::with(SOUND, changes, "exit 0");
+    let mut server = frozen(&hatari);
+    let ask = |folder: &str, frames: u32| json!({"folder": hatari.path(folder), "frames": frames});
+
+    fs::create_dir(hatari.path("full")).unwrap();
+    fs::write(hatari.path("full/a"), "").unwrap();
+    fs::create_dir(hatari.path("locked")).unwrap();
+    fs::set_permissions(hatari.path("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    for (folder, frames, why) in [
+        ("full", 5, "full: it already holds something"),
+        ("disk.st", 5, "disk.st: Not a directory"),
+        ("locked", 5, "locked: Permission denied"),
+        ("none/new", 5, "none/new: No such file"),
+        ("new", 0, "frames: 1 to 1500 are captured"),
+        ("new", 1501, "frames: 1 to 1500 are captured"),
+    ] {
+        let refused = server
+            .call("capture_frames", ask(folder, frames))
+            .unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert!(!fs::exists(hatari.path("new")).unwrap());
+
+    let shown = server.call("capture_frames", ask("new", 5)).unwrap();
+    let pictures = json!([
+        {"file": "0001.png", "first": 1, "frames": 2},
+        {"file": "0003.png", "first": 3, "frames": 3},
+    ]);
+    assert_eq!(shown, json!({"pictures": pictures, "state": "frozen"}));
+    assert_eq!(fs::read_dir(hatari.path("new")).unwrap().count(), 2);
+    let first = fs::read(hatari.path("new/0001.png")).unwrap();
+    assert!(first.starts_with(b"\x89PNG"));
+    assert_ne!(first, fs::read(hatari.path("new/0003.png")).unwrap());
+
+    server.call("resume", json!({})).unwrap();
+    let refused = server.call("capture_frames", ask("b", 5)).unwrap_err();
+    assert_eq!(refused, "the machine is running");
+}
+
+#[test]
+fn a_cancelled_capture_of_frames_keeps_nothing_and_leaves_the_machine_frozen() {
+    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let mut server = frozen(&hatari);
+    let folder = hatari.path("new");
+    let call = json!({"name": "capture_frames", "arguments": {"folder": folder, "frames": 5}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(400));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    assert!(!fs::exists(folder).unwrap());
+}

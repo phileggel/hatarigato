@@ -95,6 +95,13 @@ const TRIES: u32 = 8;
 /// The pixels of the window for one of the machine's, the size of its screen, and a position.
 type Look = ((i32, i32), (i32, i32), (i32, i32));
 
+/// A picture that stays for some frames.
+pub struct Picture {
+    pub png: Vec<u8>,
+    pub first: u16,
+    pub frames: u16,
+}
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -627,6 +634,49 @@ impl Hatari {
     pub async fn capture(&mut self, to: &Path) -> Result<Vec<u8>, String> {
         self.is_st("the screen is captured")?;
         free(to)?;
+        let base = self.base().await?;
+        let png = self.shown(base).await?;
+        keep(to, &png)?;
+        Ok(png)
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and give each
+    /// picture that differs from the one before it, with how many frames it lasts.
+    pub async fn capture_frames(&mut self, frames: u16) -> Result<Vec<Picture>, String> {
+        self.is_st("the screen is captured")?;
+        self.next_frame().await?;
+        let mut pictures: Vec<Picture> = Vec::new();
+        for first in 1..=frames {
+            // The video chip takes its address as a frame starts. One that is written later is
+            // for the next frame, while a colour is shown at once.
+            let base = self.base().await?;
+            self.next_frame().await?;
+            let png = self.shown(base).await?;
+            match pictures.last_mut() {
+                Some(picture) if picture.png == png => picture.frames += 1,
+                _ => pictures.push(Picture {
+                    png,
+                    first,
+                    frames: 1,
+                }),
+            }
+        }
+        Ok(pictures)
+    }
+
+    async fn next_frame(&mut self) -> Result<(), String> {
+        // An odd address, where the processor never is: the machine stops at the limit.
+        self.run_until("pc = 1", 1).await.map(drop)
+    }
+
+    /// Where the video memory is.
+    async fn base(&mut self) -> Result<u32, String> {
+        let base = self.read_memory(0xff8201, 3).await?;
+        Ok(u32::from(base[0]) << 16 | u32::from(base[2]) << 8)
+    }
+
+    /// The PNG of the screen at an address, with the colours of now.
+    async fn shown(&mut self, base: u32) -> Result<Vec<u8>, String> {
         let mode = self.read_memory(0xff8260, 1).await?[0] & 3;
         if let Some(name) = [None, Some("medium"), Some("high"), Some("unknown")][usize::from(mode)]
         {
@@ -634,15 +684,11 @@ impl Hatari {
                 "the machine is in {name} resolution, and only the low one, 320x200, is captured"
             ));
         }
-        let base = self.read_memory(0xff8201, 3).await?;
-        let base = u32::from(base[0]) << 16 | u32::from(base[2]) << 8;
         self.holds(base, screen::FRAME, false)
             .map_err(|why| format!("the video memory cannot be read: {why}"))?;
         let frame = self.read_memory(base, screen::FRAME).await?;
         let palette = self.read_memory(PALETTE, 32).await?;
-        let png = screen::png(&frame, &palette);
-        keep(to, &png)?;
-        Ok(png)
+        Ok(screen::png(&frame, &palette))
     }
 
     /// Refuse what is not all in the machine's memory. Hatari does not: it reads zeros
@@ -1325,6 +1371,58 @@ fn value(marker: u32) -> String {
 }
 
 /// The first number in what the debugger answers to `e`.
+/// A folder that was new or empty, and is so again unless it is `done`.
+pub struct Folder<'a> {
+    path: &'a Path,
+    made: bool,
+    kept: Vec<PathBuf>,
+}
+
+impl<'a> Folder<'a> {
+    pub fn new(path: &'a Path) -> Result<Self, String> {
+        let refused = |why| format!("{}: {why}", path.display());
+        let made = match fs::create_dir(path) {
+            Ok(()) => true,
+            Err(why) if why.kind() == ErrorKind::AlreadyExists => false,
+            Err(why) => return Err(refused(why)),
+        };
+        let folder = Folder {
+            path,
+            made,
+            kept: Vec::new(),
+        };
+        if fs::read_dir(path).map_err(refused)?.next().is_some() {
+            return Err(format!("{}: it already holds something", path.display()));
+        }
+        // One that cannot be written is told now, and not once there is something to keep.
+        tempfile::tempfile_in(path).map_err(refused)?;
+        Ok(folder)
+    }
+
+    pub fn keep(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let file = self.path.join(name);
+        keep(&file, bytes)?;
+        self.kept.push(file);
+        Ok(())
+    }
+
+    pub fn done(mut self) {
+        self.kept.clear();
+        self.made = false;
+    }
+}
+
+impl Drop for Folder<'_> {
+    fn drop(&mut self) {
+        for file in &self.kept {
+            let _ = fs::remove_file(file);
+        }
+        if self.made {
+            let _ = fs::remove_dir(self.path);
+        }
+    }
+}
+
 /// The mouse packets among the bytes of the keyboard chip: the buttons, then the move.
 fn packets(mut bytes: &[u8]) -> impl Iterator<Item = (u8, i32, i32)> {
     std::iter::from_fn(move || {
@@ -2091,5 +2189,110 @@ mod tests {
         assert!(hatari.frozen);
         hatari.resume().await.unwrap();
         all_up(&mut hatari).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn each_picture_is_kept_once_with_the_frames_it_lasts() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        // Show $60000, have each frame call $70030, and wait for ever.
+        let program = "$11 $fc $00 $06 $82 $01 $11 $fc $00 $00 $82 $03 \
+                       $21 $fc $00 $07 $00 $30 $00 $70 $41 $f9 $00 $07 $00 $40 \
+                       $46 $fc $23 $00 $60 $fe";
+        // Each frame takes a colour and sixteen pixels from the list at $70040, and reads the
+        // colour: Hatari then gives its unused bits any value.
+        let each = "$31 $d8 $82 $40 $33 $d8 $00 $06 $00 $00 $4a $78 $82 $40 $4e $73";
+        hatari
+            .write_memory(0x60000, &[0; screen::FRAME])
+            .await
+            .unwrap();
+        let list = [[0, 0]; 3]
+            .into_iter()
+            .chain([[7, 0]; 2])
+            .chain([[7, 0xff]; 4])
+            .chain([[0, 0]; 9]);
+        let list: Vec<u8> = list
+            .flat_map(|[colour, pixels]| [0, colour, pixels, pixels])
+            .collect();
+        hatari.write_memory(0x70040, &list).await.unwrap();
+        for command in [
+            &format!("w $70000 {program}"),
+            &format!("w $70030 {each}"),
+            "r pc=$70000",
+            "r sr=$2700",
+        ] {
+            hatari.ask(command).await.unwrap();
+        }
+        let from = std::time::Instant::now();
+        let pictures = hatari.capture_frames(12).await.unwrap();
+        println!("12 frames took {:?}", from.elapsed());
+        let lasted: Vec<_> = pictures.iter().map(|one| (one.first, one.frames)).collect();
+        assert_eq!(lasted, [(1, 3), (4, 2), (6, 4), (10, 3)]);
+        let palette = hatari.read_memory(PALETTE, 32).await.unwrap();
+        for (picture, colour, pixels) in [(0, 0, 0), (1, 7, 0), (2, 7, 0xff), (3, 0, 0)] {
+            let mut frame = vec![0; screen::FRAME];
+            frame[..2].fill(pixels);
+            let mut palette = palette.clone();
+            palette[1] = colour;
+            assert!(
+                pictures[picture].png == screen::png(&frame, &palette),
+                "{picture}"
+            );
+        }
+        assert!(hatari.frozen);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_picture_has_the_colours_it_was_shown_with() {
+        let mut hatari = started().await;
+        hatari.freeze().await.unwrap();
+        let program = "$70 $00 $43 $f9 $00 $07 $01 $00 $41 $f9 $00 $07 $00 $60 \
+                       $11 $fc $00 $05 $82 $01 $11 $fc $00 $00 $82 $03 \
+                       $21 $fc $00 $07 $00 $40 $00 $70 $46 $fc $23 $00 $60 $fe";
+        // As each frame starts: note at $70100 where the video chip reads, then take the next
+        // screen and a colour from the list at $70060.
+        let each = "$12 $f8 $82 $05 $11 $d8 $82 $01 $10 $18 $31 $c0 $82 $40 $4e $73";
+        let turns = [[6, 1], [5, 2], [6, 3], [5, 4], [6, 5], [5, 6]];
+        hatari
+            .write_memory(0x70060, turns.as_flattened())
+            .await
+            .unwrap();
+        for screen in [5u8, 6] {
+            let filled = [screen; screen::FRAME];
+            hatari
+                .write_memory(u32::from(screen) << 16, &filled)
+                .await
+                .unwrap();
+        }
+        for command in [
+            &format!("w $70000 {program}"),
+            &format!("w $70040 {each}"),
+            "r pc=$70000",
+            "r sr=$2700",
+        ] {
+            hatari.ask(command).await.unwrap();
+        }
+        let pictures = hatari.capture_frames(5).await.unwrap();
+        let read = hatari.read_memory(0x70100, 5).await.unwrap();
+        assert_eq!(read, [5, 6, 5, 6, 5]);
+        let palette = hatari.read_memory(PALETTE, 32).await.unwrap();
+        assert_eq!(pictures.len(), 5);
+        for (n, picture) in pictures.iter().enumerate() {
+            let mut palette = palette.clone();
+            palette[..2].copy_from_slice(&[0, turns[n][1]]);
+            assert!(
+                picture.png == screen::png(&[read[n]; screen::FRAME], &palette),
+                "{n}"
+            );
+        }
+
+        // A machine reset during a run is frozen in frame 0, and goes on from there.
+        let _ = hatari.send("hatari-shortcut coldreset");
+        let refused = hatari.run_until("pc = 1", 50).await.unwrap_err();
+        assert!(refused.starts_with("the machine was reset"), "{refused}");
+        assert_eq!(hatari.frame().await.unwrap(), 0);
+        hatari.capture_frames(3).await.unwrap();
     }
 }
