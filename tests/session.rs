@@ -2563,6 +2563,9 @@ fn the_machine_runs_for_so_many_frames_with_no_condition() {
         let refused = server.call("script", json!({"script": lost})).unwrap_err();
         assert!(refused.contains("run_until takes"), "{refused}");
     }
+    let null = json!({"condition": null, "frames": 80});
+    let refused = server.call("run_until", null).unwrap_err();
+    assert!(refused.contains("invalid type: null"), "{refused}");
     server.call("run_until", json!({"frames": 0})).unwrap_err();
     assert_eq!(breaks(), told.repeat(2));
 }

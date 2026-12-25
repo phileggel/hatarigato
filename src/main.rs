@@ -18,7 +18,7 @@ use rmcp::{
     RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tracing_subscriber::filter::{LevelFilter, Targets};
@@ -49,6 +49,11 @@ struct StartRequest {
     /// Whether Hatari's window is shown. Hidden, no display is needed. Default: true.
     #[serde(default = "shown")]
     window: bool,
+}
+
+/// What is given is no null, which may be a value that the client lost.
+fn given<'de, D: Deserializer<'de>>(held: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(held).map(Some)
 }
 
 fn one_mib() -> u32 {
@@ -133,6 +138,8 @@ struct RunRequest {
     /// A breakpoint condition of Hatari's debugger, such as `pc = $fc0030`,
     /// `( $4ba ).l > 1000 && d0 = 1`, or `( $4ba ).l ! ( $4ba ).l` for a value that changes.
     /// Left out, the machine runs for all the frames.
+    #[serde(default, deserialize_with = "given")]
+    #[schemars(with = "String")]
     condition: Option<String>,
     /// How many frames of the machine to run at most, 1 to 65535. An ST shows 50 a second,
     /// 60 or 71 in some modes.
