@@ -1,5 +1,6 @@
 //! One Hatari process: started, asked, ended.
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -108,8 +109,11 @@ const CONFIGURED: &str = "[Debugger]\nnDisasmLines = 1000\n";
 /// The most bytes that an instruction of the 68000 takes.
 const LONGEST: u32 = 10;
 
-/// The most characters a file of sounds holds: more than a million writes.
-const SOUNDS: usize = 16 << 20;
+/// The most characters a file of sounds or of calls holds: more than a million sounds.
+const LISTED: usize = 16 << 20;
+
+/// The longest name of a symbol.
+const NAME: usize = 128;
 
 /// The pixels of the window for one of the machine's, the size of its screen, and a position.
 type Look = ((i32, i32), (i32, i32), (i32, i32));
@@ -261,6 +265,8 @@ pub struct Hatari {
     pub held: u8,
     pub frozen: bool,
     marker: u32,
+    /// The names of the routines, by address.
+    symbols: BTreeMap<u32, String>,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
     ram: Range<u64>,
     rom: Option<Range<u64>>,
@@ -368,6 +374,7 @@ impl Hatari {
             held: 0,
             frozen: false,
             marker: 0,
+            symbols: BTreeMap::new(),
             ram: 0..u64::from(settings.memory_kib) * 1024,
             rom,
         };
@@ -723,13 +730,100 @@ impl Hatari {
                 })?;
                 sounds += &format!("{frame} {register} 0x{value:02x}\n");
             }
-            if sounds.len() > SOUNDS {
-                return Err(format!(
-                    "the sounds take more than {SOUNDS} characters by frame {frame}"
-                ));
-            }
+            fits(&sounds, frame)?;
         }
         Ok(sounds)
+    }
+
+    /// Give the debugger the names of a file, each moved by the offset of its section: the code,
+    /// the data, the BSS. They take the place of the ones before, which stay when the file is
+    /// refused. Gives how many there are.
+    pub async fn load_symbols(&mut self, from: &Path, offsets: [u32; 3]) -> Result<usize, String> {
+        let refused = |why: String| format!("{}: {why}", from.display());
+        let text = fs::read_to_string(readable(from)?).map_err(|why| refused(why.to_string()))?;
+        let symbols = symbols(&text, offsets).map_err(refused)?;
+        let lines = symbols
+            .iter()
+            .map(|(address, (kind, name))| format!("{address:x} {kind} {name}\n"));
+        fs::write(self.folder.path().join("new"), lines.collect::<String>())
+            .map_err(|why| format!("nothing was loaded: {why}"))?;
+        let told = self.ask("symbols new").await?;
+        let all = format!("Loaded {} symbols ", symbols.len());
+        if !told.lines().any(|line| line.starts_with(&all)) {
+            // Hatari let go of the ones before.
+            let before = if self.symbols.is_empty() {
+                "free"
+            } else {
+                "symbols"
+            };
+            self.ask(&format!("symbols {before}")).await?;
+            let why = format!("Hatari does not take all of it:\n{}", excerpt(&told));
+            return Err(refused(why));
+        }
+        fs::rename(
+            self.folder.path().join("new"),
+            self.folder.path().join("symbols"),
+        )
+        .map_err(|why| format!("the symbols are loaded, and cannot be kept: {why}"))?;
+        // Hatari tells each of them that the processor comes to, whatever its type.
+        let names = symbols.into_iter();
+        self.symbols = names.map(|(address, (_, name))| (address, name)).collect();
+        Ok(self.symbols.len())
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and give each
+    /// start of a routine that has a name as a line: the frame, the name.
+    pub async fn capture_calls(&mut self, frames: u16) -> Result<String, String> {
+        if self.symbols.is_empty() {
+            return Err("no routine has a name: load a file of symbols first".into());
+        }
+        self.next_frame().await?;
+        self.trace(Some("cpu_symbols")).await?;
+        let done = self.calls(frames).await;
+        // One that failed may have lost Hatari, and has said so.
+        if self.frozen && !self.ended() {
+            self.trace(None).await?;
+        }
+        done
+    }
+
+    async fn calls(&mut self, frames: u16) -> Result<String, String> {
+        let names: HashSet<String> = self.symbols.values().cloned().collect();
+        let mut calls = String::new();
+        // Hatari tells a routine as the machine comes to it. The one it is frozen at has not
+        // started, and is of the next frame.
+        let mut next = self.at().await?;
+        for frame in 1..=frames {
+            let from = self.output.end();
+            self.next_frame().await?;
+            let told = self.output.whole(from).ok_or_else(|| {
+                format!("frame {frame} has more starts of routines than can be followed")
+            })?;
+            let first = next.take();
+            next = self.at().await?;
+            let mut started: Vec<&str> =
+                told.lines().filter(|line| names.contains(*line)).collect();
+            if next.is_some() && started.pop() != next.as_deref() {
+                return Err(format!(
+                    "the starts of routines in frame {frame} cannot be told apart"
+                ));
+            }
+            for name in first.as_deref().into_iter().chain(started) {
+                calls += &format!("{frame} {name}\n");
+            }
+            fits(&calls, frame)?;
+        }
+        Ok(calls)
+    }
+
+    /// The name of the routine that the frozen machine is at the start of.
+    async fn at(&mut self) -> Result<Option<String>, String> {
+        let told = self.ask("e pc").await?;
+        let Some(pc) = decimal(&told) else {
+            let why = format!("the address cannot be read in:\n{told}");
+            return Err(self.lost(&why).await);
+        };
+        Ok(self.symbols.get(&(pc as u32)).cloned())
     }
 
     /// Run the frozen machine to its next frame, then for so many whole ones, and give the ranges
@@ -1587,6 +1681,65 @@ fn packets(mut bytes: &[u8]) -> impl Iterator<Item = (u8, i32, i32)> {
             }
         }
     })
+}
+
+/// Refuse a list that is longer than a file may be.
+fn fits(list: &str, frame: u16) -> Result<(), String> {
+    if list.len() > LISTED {
+        return Err(format!(
+            "the list takes more than {LISTED} characters by frame {frame}"
+        ));
+    }
+    Ok(())
+}
+
+/// The symbols of a file in the form of `nm`, a line each: the address, the type, the name.
+/// Hatari would pass over some of what is refused here, and say that the rest is loaded.
+fn symbols(
+    text: &str,
+    [code, data, bss]: [u32; 3],
+) -> Result<BTreeMap<u32, (char, String)>, String> {
+    let (mut symbols, mut names) = (BTreeMap::new(), HashSet::new());
+    for (n, line) in text.lines().enumerate() {
+        let refused = |why: &str| format!("line {}: {why}", n + 1);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [address, kind, name] = words[..] else {
+            return Err(refused("an address, a type and a name are needed"));
+        };
+        let address = u32::from_str_radix(address, 16)
+            .map_err(|_| refused(&format!("{address:?} is no hexadecimal address")))?;
+        let offset = match kind {
+            "T" | "t" | "W" | "w" => code,
+            "D" | "d" | "R" | "r" => data,
+            "B" | "b" => bss,
+            "A" | "a" => 0,
+            _ => return Err(refused(&format!("{kind:?} is no type that Hatari takes"))),
+        };
+        let address = address
+            .checked_add(offset)
+            .filter(|address| *address < 1 << 24)
+            .ok_or_else(|| refused("the address is above the 24 bits of the machine's"))?;
+        if name.len() > NAME || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(refused(&format!(
+                "a name has {NAME} ASCII characters at most"
+            )));
+        }
+        if !names.insert(name) {
+            return Err(refused(&format!("{name:?} is there twice")));
+        }
+        let kind = kind.chars().next().unwrap();
+        if let Some((_, other)) = symbols.insert(address, (kind, name.to_string())) {
+            let why = format!("{name:?} has the address of {other:?}, and Hatari keeps one");
+            return Err(refused(&why));
+        }
+    }
+    if symbols.is_empty() {
+        return Err("it holds no symbol".into());
+    }
+    Ok(symbols)
 }
 
 /// The instructions in a page of a profile, by address, and whether it is the last one. None when

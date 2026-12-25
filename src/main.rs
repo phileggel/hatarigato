@@ -253,6 +253,46 @@ struct Code {
     state: State,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SymbolsRequest {
+    /// Path of the file.
+    file: PathBuf,
+    /// Where TOS put the code of the program, in hexadecimal, such as 0x12600, when the
+    /// addresses of the file start from 0. Default: 0x0.
+    text: Option<String>,
+    /// The same for its data.
+    data: Option<String>,
+    /// The same for its BSS.
+    bss: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Loaded {
+    file: PathBuf,
+    /// How many symbols were loaded: all those of the file.
+    symbols: usize,
+    state: State,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CallsRequest {
+    /// Path of the new file.
+    file: PathBuf,
+    /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
+    /// modes, and Hatari takes that time.
+    frames: u16,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Calls {
+    file: PathBuf,
+    /// How many starts of a routine the file holds.
+    starts: usize,
+    state: State,
+}
+
 /// The longest move of the mouse, in pixels: two seconds of it.
 const FAR: i32 = 3200;
 
@@ -481,6 +521,25 @@ async fn capture_sound(
     Ok(sounds.lines().count())
 }
 
+/// Gives how many starts of a routine the file holds.
+async fn capture_calls(
+    hatari: &mut Hatari,
+    file: &Path,
+    frames: u16,
+    context: &RequestContext<RoleServer>,
+) -> Result<usize, String> {
+    if frames == 0 {
+        return Err("frames: 0 leaves the machine no time to run".into());
+    }
+    writable(file)?;
+    let calls = tokio::select! {
+        done = hatari.capture_calls(frames) => done?,
+        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+    };
+    keep(file, calls.as_bytes())?;
+    Ok(calls.lines().count())
+}
+
 /// Gives how many ranges the file holds.
 async fn capture_code(
     hatari: &mut Hatari,
@@ -704,6 +763,58 @@ impl Hatarigato {
         }))
     }
 
+    /// Load the names of a program's routines and data into the frozen machine's debugger, in
+    /// place of those before. The file is text, as `nm` writes it, a line each: the address in
+    /// hexadecimal, the type, `T` for code, `D` for data or `B` for BSS, and the name, such as
+    /// `1a4 T play_music`. A program that TOS loaded needs where TOS put it, or each name is at
+    /// a wrong address. A file with a line that Hatari would pass over, a name or an address
+    /// that is there twice is refused, and the names before stay. A condition of `run_until`
+    /// can then use a name, as in `pc = play_music`, and `capture_calls` tells them.
+    #[tool]
+    async fn load_symbols(
+        &self,
+        Parameters(request): Parameters<SymbolsRequest>,
+    ) -> Result<Json<Loaded>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let mut offsets = [0; 3];
+        let told = [&request.text, &request.data, &request.bss];
+        for (offset, told) in offsets.iter_mut().zip(told) {
+            *offset = told.as_deref().map_or(Ok(0), address)?;
+        }
+        let hatari = session.as_mut().unwrap();
+        let done = hatari.load_symbols(&request.file, offsets).await;
+        Ok(Json(Loaded {
+            symbols: over(&mut session, done)?,
+            file: request.file,
+            state: State::Frozen,
+        }))
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and keep in a new
+    /// file each start of a routine that `load_symbols` gave a name, in order. A line is the
+    /// frame, where the first whole one is 1, and the name, such as `12 play_music`. A routine
+    /// starts when its first instruction runs, by a call, by a jump, by an interrupt or by a
+    /// loop back to it. A file that is already there is refused, and so are one above 16 MiB and
+    /// a frame with more starts than can be followed. Leaves the machine frozen, also when
+    /// cancelled, and then keeps nothing.
+    #[tool]
+    async fn capture_calls(
+        &self,
+        Parameters(request): Parameters<CallsRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Calls>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = capture_calls(hatari, &request.file, request.frames, &context).await;
+        Ok(Json(Calls {
+            starts: over(&mut session, done)?,
+            file: request.file,
+            state: State::Frozen,
+        }))
+    }
+
     /// Move the mouse of the running machine by so many pixels, smoothly, and check that the
     /// machine was told of all of it. Each program makes its own position of it: to go to a
     /// position, use `point_mouse`. The session needs its window.
@@ -803,8 +914,10 @@ impl Hatarigato {
     /// action)`, `insert_floppy(file)`, `save_state(file)`, `load_state(file)`, `capture(file)`,
     /// `capture_frames(folder, frames)`, which returns the list of the pictures, each with
     /// `file`, `first` and `frames`, `capture_sound(file, frames)`, which returns how many writes
-    /// it kept, and `capture_code(file, address, length, frames)`, which returns how many ranges.
-    /// A script reaches no other file.
+    /// it kept, `capture_code(file, address, length, frames)`, which returns how many ranges,
+    /// `load_symbols(file, text, data, bss)`, the last three being integers that can be left out,
+    /// which returns how many symbols, and `capture_calls(file, frames)`, which returns how many
+    /// starts. A script reaches no other file.
     ///
     /// The keys and the mouse reach the running machine at a moment that the clock of this
     /// computer sets: a script that uses them may not give the same result each time, even from

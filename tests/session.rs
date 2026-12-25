@@ -56,6 +56,7 @@ stateload() {{ gzip -dc "$1" > mem; echo "INFO : Memory state file restored: $1"
 step() {{ [ -n "$loading" ] && stateload "$loading"; loading=; }}
 event() {{ echo "$1 $2" >> events; }}
 profile() {{ :; }}
+symbols() {{ echo "Loaded $(grep -c . "$1") symbols (1 for code) from '$1'."; }}
 setopt() {{ echo "INFO : Inserted disk '$1' to drive A:."; }}
 mfp() {{
     for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
@@ -89,6 +90,7 @@ debugger() {{
             info) mfp ;;
             trace) echo "$what" >> "$0.traced" ;;
             profile) echo "$what" >> "$0.profiled"; profile $what ;;
+            symbols) echo "$what" >> "$0.symbols"; symbols $what ;;
             statesave) statesave "$what" ;;
             stateload) loading=$what ;;
             s) step ;;
@@ -1151,6 +1153,21 @@ fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
             code("0xa00000", 1),
             format!("('{new}', 0xa00000, 2, 1)"),
         ),
+        (
+            "load_symbols",
+            json!({"file": new, "bss": "0x10"}),
+            format!("('{new}', nil, nil, 16)"),
+        ),
+        (
+            "capture_calls",
+            json!({"file": new, "frames": 0}),
+            format!("('{new}', 0)"),
+        ),
+        (
+            "capture_calls",
+            json!({"file": new, "frames": 1}),
+            format!("('{new}', 1)"),
+        ),
         ("press_key", json!({"scancode": "0x45"}), "(0x45)".into()),
         ("move_mouse", json!({"x": 1, "y": 0}), "(1, 0)".into()),
         ("move_mouse", json!({"x": 0, "y": 3201}), "(0, 3201)".into()),
@@ -1384,8 +1401,8 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
     assert_eq!(
         there,
         json!({"returned": [
-        "_G", "_VERSION", "assert", "capture", "capture_code", "capture_frames",
-        "capture_sound", "error", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "math", "mouse_button",
+        "_G", "_VERSION", "assert", "capture", "capture_calls", "capture_code", "capture_frames",
+        "capture_sound", "error", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
         "string", "table", "tonumber", "tostring", "type", "write_memory"]})
@@ -2176,4 +2193,159 @@ fn a_cancelled_capture_of_code_keeps_nothing_and_leaves_no_profile() {
     assert!(!fs::exists(hatari.path("a")).unwrap());
     let asked = fs::read_to_string(hatari.path("hatari.profiled")).unwrap();
     assert_eq!(asked, "on\noff\n");
+}
+
+/// The machine is frozen at $fc62bc, which is the start of `here`.
+const NAMES: &str =
+    "# as nm writes it\n62bc T here\n\n0006f000 t play_music\n20 D table\n4 b left\n7 A seven\n";
+
+fn load(server: &mut Server, hatari: &False, text: &str) -> Result<Value, String> {
+    fs::write(hatari.path("names"), text).unwrap();
+    let request = json!({"file": hatari.path("names"), "text": "0xfc0000", "data": "0x20000",
+        "bss": "0x30000"});
+    server.call("load_symbols", request)
+}
+
+#[test]
+fn symbols_are_moved_by_the_offset_of_their_section() {
+    let keep = "symbols() { cp $1 \"$0.given\"; echo \"Loaded $(grep -c . $1) symbols (1 for code) from '$1'.\"; }";
+    let hatari = False::with(SOUND, keep, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let running = load(&mut server, &hatari, NAMES).unwrap_err();
+    assert_eq!(running, "the machine is running");
+    server.call("freeze", json!({})).unwrap();
+    // Above the 24 bits of an address.
+    let above = load(&mut server, &hatari, NAMES).unwrap_err();
+    assert!(above.contains("line 4: the address is above"), "{above}");
+    let names = NAMES.replace("0006f000", "00000ffe");
+    assert_eq!(
+        load(&mut server, &hatari, &names).unwrap(),
+        json!({"file": hatari.path("names"), "symbols": 5, "state": "frozen"})
+    );
+    assert_eq!(
+        fs::read_to_string(hatari.path("hatari.given")).unwrap(),
+        "7 A seven\n20020 D table\n30004 b left\nfc0ffe t play_music\nfc62bc T here\n"
+    );
+}
+
+#[test]
+fn a_file_of_symbols_that_would_not_be_whole_is_refused() {
+    let hatari = False::with(SOUND, "", "exit 0");
+    let mut server = frozen(&hatari);
+    let long = format!("10 T {}", "a".repeat(129));
+    for (text, why) in [
+        ("", "it holds no symbol"),
+        ("10 T a\n10", "line 2: an address, a type and a name"),
+        ("10 T two words", "line 1: an address, a type and a name"),
+        ("$10 T a", "\"$10\" is no hexadecimal address"),
+        ("10 X a", "\"X\" is no type"),
+        ("10 T a\n20 T a", "line 2: \"a\" is there twice"),
+        ("10 T a\n10 T b", "line 2: \"b\" has the address of \"a\""),
+        (&long, "a name has 128 ASCII characters at most"),
+        ("10 T \u{e9}", "a name has 128 ASCII characters at most"),
+    ] {
+        let refused = load(&mut server, &hatari, text).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let request = json!({"file": hatari.path("nowhere")});
+    let refused = server.call("load_symbols", request).unwrap_err();
+    assert!(refused.contains("No such file"), "{refused}");
+    // Hatari was asked for none of them.
+    assert!(!fs::exists(hatari.path("hatari.symbols")).unwrap());
+}
+
+#[test]
+fn symbols_that_hatari_does_not_all_take_leave_the_ones_before() {
+    let part =
+        "symbols() { [ -e \"$0.all\" ] || echo \"Loaded 2 symbols (2 for code) from '$1'.\"; }";
+    let hatari = False::with(SOUND, part, "exit 0");
+    let mut server = frozen(&hatari);
+    let refused = load(&mut server, &hatari, "10 T a").unwrap_err();
+    assert!(refused.contains("does not take all of it"), "{refused}");
+    load(&mut server, &hatari, "10 T a\n20 T b").unwrap();
+    fs::write(hatari.path("hatari.all"), "").unwrap();
+    let refused = load(&mut server, &hatari, "10 T c\n20 T d").unwrap_err();
+    assert!(refused.contains("does not take all of it"), "{refused}");
+    let asked = fs::read_to_string(hatari.path("hatari.symbols")).unwrap();
+    assert_eq!(asked, "new\nfree\nnew\nnew\nsymbols\n");
+}
+
+fn ask_calls(hatari: &False, file: &str, frames: u32) -> Value {
+    json!({"file": hatari.path(file), "frames": frames})
+}
+
+#[test]
+fn each_start_of_a_routine_is_kept_with_its_frame() {
+    // Hatari tells `here` as it stops there, and not again as it goes on.
+    let plays = "hit() { printf 'play\\nplayer\\nplay it\\nplay\\nhere\\n'; \
+                 echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, plays, "exit 0");
+    let mut server = frozen(&hatari);
+    let none = server.call("capture_calls", ask_calls(&hatari, "a", 2));
+    assert!(none.unwrap_err().contains("no routine has a name"));
+    load(&mut server, &hatari, "62bc T here\n10 T play").unwrap();
+    for (file, frames, why) in [
+        ("a", 0, "frames: 0"),
+        ("disk.st", 2, "already there"),
+        ("nowhere/a", 2, "not written"),
+    ] {
+        let refused = server.call("capture_calls", ask_calls(&hatari, file, frames));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert!(!fs::exists(hatari.path("hatari.traced")).unwrap());
+
+    let done = server.call("capture_calls", ask_calls(&hatari, "a", 2));
+    assert_eq!(
+        done.unwrap(),
+        json!({"file": hatari.path("a"), "starts": 6, "state": "frozen"})
+    );
+    let kept = fs::read_to_string(hatari.path("a")).unwrap();
+    assert_eq!(kept, "1 here\n1 play\n1 play\n2 here\n2 play\n2 play\n");
+    let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+    assert_eq!(traced, "cpu_symbols\nnone\n");
+}
+
+#[test]
+fn starts_that_cannot_all_be_told_are_refused() {
+    for (plays, why) in [
+        ("yes here | head -n 60000", "frame 1 has more starts"),
+        ("echo play", "frame 1 cannot be told apart"),
+    ] {
+        let hit =
+            format!("hit() {{ {plays}; echo '1. CPU breakpoint condition(s) matched 1 times.'; }}");
+        let hatari = False::with(SOUND, &hit, "exit 0");
+        let mut server = frozen(&hatari);
+        load(&mut server, &hatari, "62bc T here\n10 T play").unwrap();
+        let refused = server.call("capture_calls", ask_calls(&hatari, "a", 2));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!fs::exists(hatari.path("a")).unwrap());
+        let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+        assert_eq!(traced, "cpu_symbols\nnone\n");
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_cancelled_capture_of_calls_keeps_nothing_and_leaves_no_trace() {
+    let once = "hit() { [ -z \"$ran\" ] || return 1; ran=1; \
+                echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    load(&mut server, &hatari, "10 T play").unwrap();
+    let call = json!({"name": "capture_calls", "arguments": ask_calls(&hatari, "a", 5)});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    assert!(!fs::exists(hatari.path("a")).unwrap());
+    let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
+    assert_eq!(traced, "cpu_symbols\nnone\n");
 }
