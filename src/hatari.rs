@@ -2540,12 +2540,13 @@ mod tests {
         };
         let mut hatari = Hatari::start(&settings).await.unwrap();
         sleep(Duration::from_secs(2)).await;
-        async fn all_up(hatari: &mut Hatari) {
+        async fn all_up(hatari: &mut Hatari, what: &str) {
             let from = hatari.output.end();
             hatari.move_mouse(5, 5).await.unwrap();
             let mut told = Vec::new();
             hatari.told_by_mouse(from, &mut told);
-            assert!(packets(&told).all(|(buttons, ..)| buttons == 0));
+            let up = packets(&told).all(|(buttons, ..)| buttons == 0);
+            assert!(up, "after {what}: {told:02x?}");
         }
         // For ever: keep each byte of the keyboard chip at $60006.
         let program = "$08 $38 $00 $00 $fc $00 $67 $f8 $13 $f8 $fc $02 $00 $06 $00 $06 $60 $ee";
@@ -2569,7 +2570,7 @@ mod tests {
             .await
             .unwrap();
         sleep(Duration::from_millis(200)).await;
-        all_up(&mut hatari).await;
+        all_up(&mut hatari, "a refused press").await;
 
         // Both are released, though the machine is told of neither.
         for button in [LEFT, RIGHT] {
@@ -2586,7 +2587,7 @@ mod tests {
             .await
             .unwrap();
         sleep(Duration::from_millis(200)).await;
-        all_up(&mut hatari).await;
+        all_up(&mut hatari, "a refused release").await;
 
         // The debugger opens as the press is told: what a hand does from the window.
         let _ = hatari.send("hatari-debug b ( $60006 ).b = $fa :once");
@@ -2598,7 +2599,7 @@ mod tests {
         );
         assert!(hatari.frozen);
         hatari.resume().await.unwrap();
-        all_up(&mut hatari).await;
+        all_up(&mut hatari, "a press seen by hand").await;
     }
 
     #[tokio::test]
