@@ -661,6 +661,66 @@ impl Hatari {
         }
     }
 
+    /// Whether these registers can be written: each one there is, with a value it can hold.
+    pub fn takes(&self, values: &BTreeMap<String, u32>) -> Result<(), String> {
+        if values.is_empty() {
+            return Err("no register is given".into());
+        }
+        for (name, &value) in values {
+            match name.as_bytes() {
+                [b'a' | b'd', b'0'..=b'7'] => {}
+                b"sr" if value > 0xffff => {
+                    return Err(format!("sr has 16 bits: it cannot hold 0x{value:08x}"));
+                }
+                b"sr" => {}
+                b"pc" if value % 2 == 1 => {
+                    return Err(format!("0x{value:08x} is odd: no instruction is there"));
+                }
+                b"pc" => self.holds(value, 2, false)?,
+                _ => {
+                    return Err(format!(
+                        "{name:?} is no register: there are d0 to d7, a0 to a7, pc and sr"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write registers of the frozen machine, which `takes` them, and read them all back.
+    pub async fn write_registers(
+        &mut self,
+        values: &BTreeMap<String, u32>,
+    ) -> Result<Registers, String> {
+        // First SR: it says which stack pointer A7 is. PC comes last, by its name.
+        let (first, rest): (Vec<_>, Vec<_>) = values.iter().partition(|(name, _)| *name == "sr");
+        for (name, value) in first.into_iter().chain(rest) {
+            self.ask(&format!("r {name}=${value:x}")).await?;
+        }
+        let held = self.registers().await?;
+        for (name, value) in values {
+            let (now, new) = match name.as_str() {
+                "sr" => (&held.sr, format!("0x{value:04x}")),
+                "pc" => (&held.pc, format!("0x{value:08x}")),
+                _ => {
+                    let many = if name.starts_with('d') {
+                        &held.d
+                    } else {
+                        &held.a
+                    };
+                    let n = usize::from(name.as_bytes()[1] - b'0');
+                    (&many[n], format!("0x{value:08x}"))
+                }
+            };
+            if *now != new {
+                return Err(format!(
+                    "the write did not land: {name} holds {now}, and not {new}"
+                ));
+            }
+        }
+        Ok(held)
+    }
+
     /// How the hardware of the frozen machine is set.
     pub async fn hardware(&mut self) -> Result<Hardware, String> {
         self.is_st("the hardware is read")?;

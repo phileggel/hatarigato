@@ -32,6 +32,7 @@ A function that returns nothing gives no value here. An address is a number, suc
 | `read_memory(address, length)` | the bytes, as a string for `string.unpack` |
 | `write_memory(address, bytes)`, with a string, as `string.pack` makes it | |
 | `registers()` | a table: `d0` to `d7`, `a0` to `a7`, `pc`, `sr` |
+| `write_registers(values)`, with a table such as `{d0 = 1, pc = 0x70000}` | |
 | `hardware()` | a table: each value by its address |
 | `press_key(scancode)` | |
 | `move_mouse(x, y)` | |

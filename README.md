@@ -41,7 +41,7 @@ time, and running to be given a key or the mouse.
 |---|---|
 | `run_until` | run to a condition, such as an address reached or a value in memory, or for a number of frames |
 | `read_memory`, `write_memory` | read the RAM or the ROM, to the answer or to a file; write the RAM |
-| `registers` | read the registers of the processor |
+| `registers`, `write_registers` | read the registers of the processor; write some of them |
 | `hardware` | read how the video, the palette, the interrupts and the timers are set (ST and Mega ST) |
 | `press_key` | press a key |
 | `move_mouse` | move the mouse by so many pixels |

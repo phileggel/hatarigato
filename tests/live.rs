@@ -741,3 +741,47 @@ fn a_double_click_opens_an_icon_each_time() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_script_calls_a_routine_with_the_registers_it_chose() {
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    let script = r#"
+        -- add.l d1,d0; rts, and where it returns to: bra.s to itself.
+        write_memory(0x70000, "\xd0\x81\x4e\x75")
+        write_memory(0x70010, "\x60\xfe")
+        -- stop #$2700, which nothing ends.
+        write_memory(0x70020, "\x4e\x72\x27\x00")
+        local function routine(x, y, mode)
+            write_memory(0x60000, string.pack(">I4", 0x70010))
+            write_registers({d0 = x, d1 = y, a7 = 0x60000, sr = mode, pc = 0x70000})
+            assert(run_until("pc = $70010", 5), "it does not return")
+            local now = registers()
+            return {now.d0, now.a7, now.sr >> 8}
+        end
+        local first = routine(2, 3, 0x2700)
+        local again = routine(0xffffffff, 2, 0x0700)
+        -- The stack of the other mode is where it was left.
+        write_registers({sr = 0x2700})
+        local other = registers().a7
+        -- From a processor that waits for ever.
+        write_registers({pc = 0x70020})
+        run_until(2)
+        return {first, again, other, routine(4, 5, 0x2700)}
+    "#;
+    let told = server.call("script", json!({"script": script})).unwrap();
+    let after = 0x60004;
+    assert_eq!(
+        told["returned"],
+        json!([[5, after, 0x27], [1, after, 0x07], after, [9, after, 0x27]])
+    );
+    // One register is written, and the others are as they were.
+    let before = server.call("registers", json!({})).unwrap();
+    let mut now = server
+        .call("write_registers", json!({"values": {"a3": "0xdeadbeef"}}))
+        .unwrap();
+    assert_eq!(now["a"][3], "0xdeadbeef");
+    now["a"][3] = before["a"][3].clone();
+    assert_eq!(now, before);
+}

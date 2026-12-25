@@ -47,7 +47,8 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
             "script",
             "start",
             "stop",
-            "write_memory"
+            "write_memory",
+            "write_registers"
         ]
     );
     // Some clients refuse the whole list for a property whose schema is a mere `true`.

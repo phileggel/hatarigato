@@ -56,6 +56,7 @@ enum Said {
     Resume,
     FastForward(bool),
     Registers,
+    WriteRegisters(BTreeMap<String, u32>),
     Hardware,
     RunUntil(Option<String>, u16),
     ReadMemory(u32, usize),
@@ -231,6 +232,10 @@ async fn call_on(
             Said::Resume => json!(hatari.resume().await?),
             Said::FastForward(on) => json!(hatari.fast_forward(on).await?),
             Said::Registers => json!(hatari.registers().await?),
+            Said::WriteRegisters(values) => {
+                hatari.takes(&values)?;
+                json!(hatari.write_registers(&values).await?)
+            }
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
                 json!(run_until(hatari, condition.as_deref(), most, context).await?)
@@ -474,6 +479,9 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
             }
         }
         Ok(registers)
+    })?;
+    give(&lua, "write_registers", |_, values| {
+        ask(Said::WriteRegisters(values)).map(drop)
     })?;
     give(&lua, "hardware", |lua, ()| {
         let told = ask(Said::Hardware)?;

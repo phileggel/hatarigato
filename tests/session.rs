@@ -674,6 +674,93 @@ fn memory_is_read_and_written_only_while_frozen_and_in_ram() {
     }
 }
 
+/// The false Hatari's registers, which hold what is written: `held` is `name=value` words.
+const HELD: &str = r#"
+registers() {
+    eval "$written"
+    for n in 0 1 2 3 4 5 6 7; do
+        eval "echo D$n \${d$n:-00000000} A$n \${a$n:-00000000}"
+    done
+    echo "SR=${sr:-2300}"
+}
+debugger() {
+    while read -r word what; do
+        case "$word $what" in
+            "e pc") value $((0x${pc:-fc62bc})) ;;
+            "e "*) value "${what#e }" ;;
+            "r "?*) echo "$what" >> "$0.written"; land "$(echo "$what" | tr -d '$')" ;;
+            "r ") registers ;;
+            "c ") return ;;
+            "quit "*) quit ;;
+        esac
+    done
+}
+land() { eval "$(printf '%s=%08x' "${1%=*}" "0x${1#*=}")"; sr=$(printf %s "${sr:-2300}" | tail -c 4); }
+"#;
+
+#[test]
+fn registers_are_written_only_while_frozen_and_none_when_one_is_refused() {
+    let hatari = False::with(SOUND, HELD, "exit 0");
+    let mut server = frozen(&hatari);
+    let write = |values: Value| json!({"values": values});
+    let all = json!({"a7": "0x60000", "d0": "0x12", "pc": "0x70000", "sr": "0x2700"});
+    let now = server.call("write_registers", write(all.clone())).unwrap();
+    assert_eq!(now["d"][0], "0x00000012");
+    assert_eq!(now["d"][1], "0x00000000");
+    assert_eq!(now["a"][7], "0x00060000");
+    assert_eq!(now["pc"], "0x00070000");
+    assert_eq!(now["sr"], "0x2700");
+    // SR first: it says which stack pointer A7 is.
+    let order = "sr=$2700\na7=$60000\nd0=$12\npc=$70000\n";
+    assert_eq!(
+        fs::read_to_string(hatari.path("hatari.written")).unwrap(),
+        order
+    );
+    for (name, value, why) in [
+        ("pc", "0x70001", "0x00070001 is odd"),
+        ("pc", "0x800000", "is not all in"),
+        ("sr", "0x12700", "sr has 16 bits"),
+        ("d1", "0x100000000", "d1: \"0x100000000\" is no value"),
+        ("d1", "12", "d1: \"12\" is no value"),
+        ("d8", "0x0", "\"d8\" is no register"),
+        ("usp", "0x0", "\"usp\" is no register"),
+        ("D0", "0x0", "\"D0\" is no register"),
+    ] {
+        let refused = server.call("write_registers", write(json!({"d0": "0x1", name: value})));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let refused = server.call("write_registers", write(json!({})));
+    assert_eq!(refused.unwrap_err(), "no register is given");
+    assert_eq!(
+        fs::read_to_string(hatari.path("hatari.written")).unwrap(),
+        order
+    );
+    server.call("resume", json!({})).unwrap();
+    let refused = server.call("write_registers", write(all)).unwrap_err();
+    assert_eq!(refused, "the machine is running");
+}
+
+#[test]
+fn a_register_that_did_not_take_its_value_is_named() {
+    for (name, value, why) in [
+        ("d3", "0x1", "d3 holds 0x00000004, and not 0x00000001"),
+        ("a7", "0x1", "a7 holds 0x00000018, and not 0x00000001"),
+        ("pc", "0x70000", "pc holds 0x00fc62bc, and not 0x00070000"),
+        ("sr", "0x2700", "sr holds 0x2308, and not 0x2700"),
+    ] {
+        // The sound one takes no value.
+        let hatari = False::sound();
+        let mut server = frozen(&hatari);
+        let refused = server.call("write_registers", json!({"values": {name: value}}));
+        assert_eq!(
+            refused.unwrap_err(),
+            format!("the write did not land: {why}")
+        );
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
 #[test]
 fn a_read_that_fell_short_or_a_write_that_did_not_land_is_told() {
     let read = ("read_memory", json!({"address": "0x70000", "length": 3}));
@@ -1320,6 +1407,10 @@ fn a_script_that_fails_says_at_which_line_and_why() {
             "\nwrite_memory(0x70000, 0x4e71)",
             "script:2: write_memory takes a string of bytes, and this is of type integer",
         ),
+        (
+            "\nwrite_registers({d9 = 1})",
+            "script:2: \"d9\" is no register: there are d0 to d7, a0 to a7, pc and sr",
+        ),
         ("\nreturn tostring({})", "script:2: a table has no text"),
         (
             "\nreturn ('%s'):format(freeze)",
@@ -1410,7 +1501,7 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
         "capture_sound", "error", "fast_forward", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "load_symbols", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
-        "string", "table", "tonumber", "tostring", "type", "write_memory"]})
+        "string", "table", "tonumber", "tostring", "type", "write_memory", "write_registers"]})
     );
 }
 
