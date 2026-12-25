@@ -219,7 +219,7 @@ struct SoundRequest {
     /// Path of the new file.
     file: PathBuf,
     /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
-    /// modes, and Hatari takes that time.
+    /// modes, and Hatari runs them faster.
     frames: u16,
 }
 
@@ -241,7 +241,7 @@ struct CodeRequest {
     /// How many bytes of it.
     length: usize,
     /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
-    /// modes, and Hatari takes that time.
+    /// modes, and Hatari runs them faster.
     frames: u16,
 }
 
@@ -281,7 +281,7 @@ struct CallsRequest {
     /// Path of the new file.
     file: PathBuf,
     /// How many frames of the machine, 1 to 65535. An ST shows 50 a second, 60 or 71 in some
-    /// modes, and Hatari takes that time.
+    /// modes, and Hatari runs them faster.
     frames: u16,
 }
 
@@ -644,7 +644,7 @@ impl Hatarigato {
         }))
     }
 
-    /// Let the frozen machine run again.
+    /// Let the frozen machine run again, at its own speed.
     #[tool]
     async fn resume(&self) -> Result<Json<Now>, String> {
         let mut session = self.session.lock().await;
@@ -656,8 +656,9 @@ impl Hatarigato {
         }))
     }
 
-    /// Let the frozen machine run until a condition is met, or for a number of frames. It is
-    /// frozen again there, and no breakpoint is left.
+    /// Let the frozen machine run until a condition is met, or for a number of frames, as fast as
+    /// this computer allows: it does the same as at its own speed, in less time, a boot and a load
+    /// from a floppy too. It is frozen again there, and no breakpoint is left.
     #[tool]
     async fn run_until(
         &self,
