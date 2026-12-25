@@ -61,6 +61,10 @@ and this file and the project's documents hold only what is this project's own.
   finding is settled, the agent squashes it into `main`
   under that title, with the commit's body and nothing of its fixups. The owner reads no
   pull request: the review is what stands between a change and `main`.
+- A failure of the live run is never settled by running it again. Its cause is fixed, or a
+  `flaky` issue is filed with the output, put on the board, and fixed in a pull request of
+  its own before the change is merged. When the cause cannot be found, that pull request
+  makes the test say what it saw, and the owner decides whether the change goes on.
 - The `Quality` run of the merge commit is read too. Until it is green, nothing is merged
   except what repairs it, and no batch is tagged. A red one comes first: its cause is
   fixed, or a `flaky` issue is filed and fixed.
