@@ -1,0 +1,44 @@
+---
+name: run-batch
+description: Run the batch the owner approved, every Queued issue of hatarigato through next-issue in order, then end it with its tag, its audit and a closing brief. Use only when the owner says to run or to do the batch.
+---
+
+# Run the batch
+
+It chains what exists and decides nothing: an issue is `/next-issue`'s, the batch is the
+owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
+`~/.claude/plugins/installed_plugins.json`.
+
+1. **Show it.** `git status --short` is empty, and `main` is checked out and fresh
+   (`git pull --ff-only`). Else stop and say so. `python3 {flow}/scripts/project.py batch`
+   prints the issues in order. With none Queued, In progress or In review, there is no batch
+   to run: say so, and offer `/flow:plan-batch`. Else show the list and start: the owner's
+   word was the yes.
+2. **Ask first.** Read every issue left and the code it names. What only the owner can
+   answer is asked now, one question at a time, and each answer is recorded on its issue as
+   `/next-issue` says. After that, a question is asked only for what the reading could not
+   show.
+3. **Run them.** `/next-issue` for each, in order; one that has a branch or a pull request
+   goes on from there. No yes is asked between two issues: one line says what landed, and
+   the next starts.
+   - While one waits for its live run or for `Quality`, the next is prepared in a worktree
+     of its own, unless it needs the first or touches the same code. They land in order.
+   - One live run at a time: two of them share the computer, and their failures tell nothing.
+   - An issue that waits for the owner is named and left, and the next one is taken, unless
+     that one needs it.
+   - The same check that fails three times on one issue stops the batch: say where, and what
+     was tried.
+4. **End it**, once every issue is Done or left:
+   - An issue left goes back to Ready: `python3 {flow}/scripts/project.py back <n>`.
+   - The `Quality` run of the head of `main` is green. The tag has the name of the batch on
+     the board, and is annotated: `git tag -a batch/<name> -m "Batch <name>"`, then
+     `git push origin batch/<name>`. A batch where nothing landed gets no tag and no audit.
+   - `/flow:flow-audit`.
+   - The worktrees and the branches that this run made are removed, once merged. Anything
+     else that is found is named and not touched.
+5. **Say it**, last and in plain words: what landed, each with its pull request; what a user
+   of the server notices, or nothing; what was left, and why; what the audit found; whether
+   a `feat` or a `fix` waits for a release. Then what the audit asks of the owner, one
+   question at a time.
+
+The batch is never added to, reordered or cut without the owner's yes. No release is made.
