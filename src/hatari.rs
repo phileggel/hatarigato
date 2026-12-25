@@ -65,6 +65,15 @@ const MATCHED: &str = "CPU breakpoint condition(s) matched";
 /// What it writes when it takes a breakpoint.
 const TAKEN: &str = "condition(s) added:";
 
+/// What it writes when it takes a floppy image.
+const INSERTED: &str = "Inserted disk '";
+
+const NOT_TAKEN: &str = "Hatari did not take the floppy image";
+
+/// How many frames a drive has to answer: a disk turns five times a second, and the
+/// controller gives up after five turns.
+const TURNS: u16 = 150;
+
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
@@ -199,6 +208,7 @@ pub struct Hatari {
     /// What a state must have been saved on to be loaded here.
     kind: String,
     tos: PathBuf,
+    memory_kib: u32,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -270,7 +280,9 @@ impl Hatari {
             .stderr(stderr)
             .kill_on_drop(true);
         if let Some(floppy) = &settings.floppy {
-            command.arg("--disk-a").arg(copied(floppy, folder.path())?);
+            command
+                .arg("--disk-a")
+                .arg(copied(floppy, &folder.path().join("floppy"))?);
         }
         die_with_this_process(&mut command);
 
@@ -294,6 +306,7 @@ impl Hatari {
             machine: settings.machine,
             kind,
             tos: tos.clone(),
+            memory_kib: settings.memory_kib,
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -341,8 +354,8 @@ impl Hatari {
             return Err("Hatari did not take the machine or its memory as asked".into());
         }
         // Hatari starts all the same with a floppy image it could not take.
-        if floppy && !output.contains("Inserted disk '") {
-            return Err("Hatari did not take the floppy image".into());
+        if floppy && !output.contains(INSERTED) {
+            return Err(NOT_TAKEN.into());
         }
         Ok(())
     }
@@ -673,6 +686,98 @@ impl Hatari {
             }
             _ => Ok(file),
         }
+    }
+
+    /// Copy a floppy image into the session's folder, once another Hatari has read it. For an
+    /// image it does not know, Hatari ejects the one that is there. It takes one that is too
+    /// short, and falls once the machine turns the disk.
+    pub async fn tried(&mut self, floppy: &Path) -> Result<PathBuf, String> {
+        let folder = format!("floppy-{}", self.marker());
+        let folder = self.folder.path().join(folder);
+        let copy = copied(floppy, &folder)?;
+        // The debugger takes neither a space nor a long name. Hatari goes by the extension.
+        let name = copy.file_name().unwrap().to_string_lossy().to_lowercase();
+        let packed = name.strip_suffix(".gz");
+        let extension = packed
+            .unwrap_or(&name)
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        let extension: String = extension
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let end = if packed.is_some() { ".gz" } else { "" };
+        let tried = folder.join(format!("disk.{extension}{end}"));
+        fs::rename(&copy, &tried)
+            .map_err(|why| format!("{}: not copied: {why}", floppy.display()))?;
+
+        let settings = Settings {
+            tos: self.tos.clone(),
+            floppy: Some(tried.clone()),
+            machine: self.machine,
+            memory_kib: self.memory_kib,
+            window: false,
+        };
+        let refused = |why| {
+            let name = floppy.display();
+            format!("{name}: Hatari does not take this floppy image: {why}")
+        };
+        let untried = |why| format!("the floppy image could not be tried: {why}");
+        let mut other = Hatari::start(&settings).await.map_err(|why| {
+            if why.contains(NOT_TAKEN) {
+                refused(why)
+            } else {
+                untried(why)
+            }
+        })?;
+        match other.reads_a_floppy().await {
+            Ok(()) => other.end().await.map(|_| tried).map_err(untried),
+            Err(why) if other.ended() => Err(refused(why)),
+            Err(why) => Err(untried(why)),
+        }
+    }
+
+    /// Have the machine turn the disk in drive A, whatever its ROM does, until its controller
+    /// has looked for a sector.
+    async fn reads_a_floppy(&mut self) -> Result<(), String> {
+        self.freeze().await?;
+        // Drive A, side 0, by the sound chip's port; the command "read address"; wait for its
+        // end, told by bit 5 of $fffa01; then for ever.
+        let program = "w $70000 $11 $fc $00 $0e $88 $00 $11 $fc $00 $05 $88 $02 \
+                       $31 $fc $00 $80 $86 $06 $31 $fc $00 $c0 $86 $04 \
+                       $08 $38 $00 $05 $fa $01 $66 $f8 $60 $fe";
+        for command in [program, "r pc=$70000", "r sr=$2700"] {
+            self.ask(command).await?;
+        }
+        if self.run_until("pc = $70020", TURNS).await? {
+            Ok(())
+        } else {
+            Err("its drive does not answer".into())
+        }
+    }
+
+    /// Put a floppy that was tried in drive A, in place of the one that is there. The machine
+    /// stays as it is, running or frozen.
+    pub async fn insert_floppy(&mut self, tried: &Path) -> Result<(), String> {
+        let name = tried
+            .strip_prefix(self.folder.path())
+            .expect("a floppy that was tried is in the session's folder")
+            .display()
+            .to_string();
+        let ran = !self.frozen;
+        if ran {
+            self.freeze().await?;
+        }
+        let told = self.ask(&format!("setopt --disk-a {name}")).await?;
+        if ran {
+            self.resume().await?;
+        }
+        if !told.contains(INSERTED) {
+            return Err(format!("{NOT_TAKEN}, and drive A may be empty:\n{told}"));
+        }
+        Ok(())
     }
 
     /// Save the state of the frozen machine to a file that is not there yet. The machine is
@@ -1070,7 +1175,7 @@ fn readable(file: &Path) -> Result<PathBuf, String> {
 /// A copy for the session: Hatari writes what the machine changes back to the image.
 fn copied(floppy: &Path, folder: &Path) -> Result<PathBuf, String> {
     let from = readable(floppy)?;
-    let to = folder.join("floppy").join(from.file_name().unwrap());
+    let to = folder.join(from.file_name().unwrap());
     fs::create_dir(to.parent().unwrap())
         .and_then(|()| fs::copy(&from, &to))
         .map_err(|why| format!("{}: not copied: {why}", floppy.display()))?;
@@ -1439,5 +1544,80 @@ mod tests {
             hatari.resume().await.unwrap();
         }
         assert!(!folder.path().join("c.png").exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn the_machine_reads_the_floppy_that_was_inserted() {
+        let folder = tempfile::tempdir().unwrap();
+        let image = |name: &str, held: &[u8]| {
+            let file = folder.path().join(name);
+            fs::write(&file, held).unwrap();
+            file
+        };
+        // The boot sector tells one from the other: the rest of it is a sound one.
+        let floppy = |mark: u8| {
+            let mut held = vec![0; 720 * 1024];
+            held[11..30].copy_from_slice(&[
+                0, 2, 2, 1, 0, 2, 112, 0, 0xa0, 5, 0xf9, 5, 0, 9, 0, 2, 0, 0, 0,
+            ]);
+            held[64] = mark;
+            held
+        };
+        let first = image("first.st", &floppy(0x11));
+        let second = image(&format!("the {}.ST", "second".repeat(40)), &floppy(0x22));
+        let settings = Settings {
+            tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
+            floppy: Some(first.clone()),
+            machine: Machine::St,
+            memory_kib: 1024,
+            window: false,
+        };
+        let mut hatari = Hatari::start(&settings).await.unwrap();
+        sleep(Duration::from_secs(4)).await;
+        // XBIOS Floprd: one sector, the first, to $60000; then for ever.
+        let program = "w $70000 $3f $3c $00 $01 $42 $67 $42 $67 $3f $3c $00 $01 $42 $67 $42 $a7 \
+                       $48 $79 $00 $06 $00 $00 $3f $3c $00 $08 $4e $4e $4f $ef $00 $14 $60 $fe";
+        for (inserted, mark) in [(None, 0x11), (Some(&second), 0x22), (Some(&first), 0x11)] {
+            for frozen in [false, true] {
+                if frozen {
+                    hatari.freeze().await.unwrap();
+                }
+                if let Some(file) = inserted {
+                    let tried = hatari.tried(file).await.unwrap();
+                    hatari.insert_floppy(&tried).await.unwrap();
+                }
+                assert_eq!(hatari.frozen, frozen);
+                if !frozen {
+                    hatari.freeze().await.unwrap();
+                }
+                for command in ["w $60040 $00", program, "r pc=$70000", "r sr=$2300"] {
+                    hatari.ask(command).await.unwrap();
+                }
+                assert!(hatari.run_until("pc = $70020", 500).await.unwrap());
+                assert_eq!(hatari.read_memory(0x60040, 1).await.unwrap(), [mark]);
+                hatari.resume().await.unwrap();
+            }
+        }
+        assert_eq!(fs::read(&second).unwrap(), floppy(0x22));
+        // Hatari would eject the one that is there, or fall once the machine turns the disk.
+        hatari.freeze().await.unwrap();
+        for bad in [
+            image("tiny.st", &[0; 5120]),
+            image("bad.msa", b"none"),
+            image("bad.bin", &floppy(0x33)),
+        ] {
+            let refused = hatari.tried(&bad).await.unwrap_err();
+            assert!(
+                refused.contains("Hatari does not take this floppy image"),
+                "{refused}"
+            );
+            assert!(!hatari.ended());
+        }
+        for command in ["w $60040 $00", "r pc=$70000", "r sr=$2300"] {
+            hatari.ask(command).await.unwrap();
+        }
+        assert!(hatari.run_until("pc = $70020", 500).await.unwrap());
+        assert_eq!(hatari.read_memory(0x60040, 1).await.unwrap(), [0x11]);
     }
 }

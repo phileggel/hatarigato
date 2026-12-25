@@ -139,6 +139,13 @@ struct StateRequest {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct FloppyRequest {
+    /// Path of the floppy image.
+    file: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ScriptRequest {
     /// The text of the script.
     script: String,
@@ -339,6 +346,35 @@ impl Hatarigato {
         Ok(Json(Ran {
             state: State::Frozen,
             met,
+        }))
+    }
+
+    /// Put a floppy image in drive A, in place of the one that is there. The machine works on a
+    /// fresh copy: the file is never changed, and what the machine wrote on an earlier copy of
+    /// it is not there. It stays running or frozen, as it was.
+    #[tool]
+    async fn insert_floppy(
+        &self,
+        Parameters(request): Parameters<FloppyRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Kept>, String> {
+        let mut session = self.session.lock().await;
+        up(&mut session).await?;
+        let hatari = session.as_mut().unwrap();
+        let tried = tokio::select! {
+            tried = hatari.tried(&request.file) => tried?,
+            () = context.ct.cancelled() => return Err("cancelled".into()),
+        };
+        let done = hatari.insert_floppy(&tried).await;
+        over(&mut session, done)?;
+        let frozen = session.as_ref().unwrap().frozen;
+        Ok(Json(Kept {
+            file: request.file,
+            state: if frozen {
+                State::Frozen
+            } else {
+                State::Running
+            },
         }))
     }
 
