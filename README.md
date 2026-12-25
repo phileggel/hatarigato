@@ -23,7 +23,7 @@ nothing.
 
 | Group | Tools |
 |---|---|
-| Session | start, with a floppy image; change the floppy; stop; freeze; resume; run faster than real time, or not; a Lua script that does many of these calls in one |
+| Session | start, with a floppy image and one of its programs; change the floppy; stop; freeze; resume; run faster than real time, or not; a Lua script that does many of these calls in one |
 | Machine | read and write memory; registers; how the hardware is set, on an ST or a Mega ST; run to a breakpoint; press a key; move the mouse and press its buttons; keep each write to the sound chip, frame by frame; keep which code ran, and so which did not; load the names of a program's routines, and keep each start of one |
 | State | save; load |
 | Screen | an exact capture, rebuilt from video memory, or one of each picture that successive frames show, in low resolution on an ST or a Mega ST |

@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::floppy;
 use crate::mouse::Mouse;
 use crate::screen;
 
@@ -128,6 +129,8 @@ pub struct Picture {
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
+    /// Path of a program on the floppy, that starts by itself.
+    pub program: Option<String>,
     pub machine: Machine,
     pub memory_kib: u32,
     pub window: bool,
@@ -345,9 +348,24 @@ impl Hatari {
             .stderr(stderr)
             .kill_on_drop(true);
         if let Some(floppy) = &settings.floppy {
-            command
-                .arg("--disk-a")
-                .arg(copied(floppy, &folder.path().join("floppy"))?);
+            let floppy = copied(floppy, &folder.path().join("floppy"))?;
+            if let Some(program) = &settings.program {
+                // Hatari only warns of it, and starts nothing.
+                if let Some(&[major @ ..=1, minor]) = image.get(2..4)
+                    && (major, minor) < (1, 4)
+                {
+                    return Err(format!(
+                        "program: Hatari starts one by itself from TOS 1.04 on, \
+                         and this ROM is {major}.{minor:02x}"
+                    ));
+                }
+                // Nor does the machine say anything of a program that is not there.
+                let held = fs::read(&floppy).map_err(|why| format!("the floppy: {why}"))?;
+                command.args(["--auto", &floppy::program(&held, program)?]);
+            }
+            command.arg("--disk-a").arg(floppy);
+        } else if settings.program.is_some() {
+            return Err("program: there is no floppy to start it from".into());
         }
         die_with_this_process(&mut command);
 
@@ -1359,6 +1377,7 @@ impl Hatari {
         let settings = Settings {
             tos: self.tos.clone(),
             floppy: Some(tried.clone()),
+            program: None,
             machine: self.machine,
             memory_kib: self.memory_kib,
             window: false,
@@ -2119,6 +2138,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            program: None,
             machine: Machine::St,
             memory_kib: 1024,
             window: false,
@@ -2504,6 +2524,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: Some(first.clone()),
+            program: None,
             machine: Machine::St,
             memory_kib: 1024,
             window: false,
@@ -2584,6 +2605,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            program: None,
             machine: Machine::St,
             memory_kib: 1024,
             window: true,
@@ -2703,6 +2725,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            program: None,
             machine: Machine::St,
             memory_kib: 1024,
             window: true,
