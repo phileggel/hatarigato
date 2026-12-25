@@ -375,7 +375,7 @@ impl Hatarigato {
         }))
     }
 
-    /// Press a key of the running machine, hold it for a tenth of a second, and release it.
+    /// Press a key of the running machine, hold it for five frames, and release it.
     #[tool]
     async fn press_key(
         &self,

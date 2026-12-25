@@ -105,6 +105,8 @@ mkfifo "$fifo"
 exec 3<>"$fifo"
 {first}
 while read -r _ word value <&3; do
+    # A frame goes by between two lines.
+    [ "$value" = VBL ] && {{ frame=$((${{frame:-100}} + 1)); value=$frame; }}
     [ "$word" = e ] && value "$value"
     [ "$word" = b ] && {{ printf '1. CPU breakpoint condition(s) matched 1 times.\n\t%s\n' "$value"; debugger; }}
     case $word in keydown | keyup) event "$word" "$value" ;; quit) quit ;; esac
@@ -1565,4 +1567,52 @@ fn a_key_is_pressed_and_released_on_a_running_machine() {
         "{refused}"
     );
     server.call("freeze", json!({})).unwrap();
+}
+
+#[test]
+fn a_key_is_held_for_frames_and_never_left_down() {
+    // An error of another matter is no refusal of the key.
+    let noisy = "event() { echo \"$1 $2 ${frame:-100}\" >> events; echo 'ERROR: another matter'; }";
+    let hatari = False::with(SOUND, noisy, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap();
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39 100\nkeyup 0x39 106\n");
+
+    // A machine that makes no frame.
+    let still = "event() { echo \"$1 $2\" >> events; }
+        value() { case $value in $frame) set -- 100 ;; esac; printf '= %%1 (bin), #%d (dec), $%x (hex)\\n' \"$1\" \"$1\"; }";
+    let hatari = False::with(SOUND, still, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    let refused = server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap_err();
+    assert_eq!(refused, "the machine did not make 5 frames");
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39\nkeyup 0x39\n");
+}
+
+#[test]
+fn a_debugger_opened_by_hand_as_a_key_is_pressed_costs_no_session() {
+    let by_hand = "event() { [ -n \"$once\" ] || { once=1; debugger; }; }";
+    let hatari = False::with(SOUND, by_hand, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let refused = server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap_err();
+    assert!(
+        refused.starts_with("the debugger was opened by hand"),
+        "{refused}"
+    );
+    server.call("registers", json!({})).unwrap();
+    server.call("resume", json!({})).unwrap();
 }

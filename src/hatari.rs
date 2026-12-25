@@ -74,9 +74,9 @@ const NOT_TAKEN: &str = "Hatari did not take the floppy image";
 /// controller gives up after five turns.
 const TURNS: u16 = 150;
 
-/// How long a key is held: a program that looks at its keys once a frame, or once in a few,
-/// must see it down.
-const HELD_FOR: Duration = Duration::from_millis(100);
+/// How many frames a key is held for: a program that looks at its keys once in a few must see
+/// it down, and the ROM must not repeat it.
+const HELD_FOR: u64 = 5;
 
 pub struct Settings {
     pub tos: PathBuf,
@@ -692,21 +692,66 @@ impl Hatari {
         }
     }
 
-    /// Press a key of the running machine, hold it, and release it.
+    /// Press a key of the running machine, hold it for a few frames, and release it.
     pub async fn press_key(&mut self, scancode: u8) -> Result<(), String> {
-        for (event, then) in [("keydown", HELD_FOR), ("keyup", Duration::ZERO)] {
-            let marker = self.marker();
-            let from = self.output.end();
-            // In hexadecimal: a lone digit would be the character.
-            let lines = format!("hatari-event {event} {scancode:#04x}\nhatari-debug e {marker}");
-            let asked = self.send(&lines) == Ok(true);
-            let told = self.answered(asked, from, marker).await?;
-            if told.contains("ERROR") {
-                return Err(format!("Hatari did not take the key:\n{}", said(&told)));
-            }
-            sleep(then).await;
+        // In hexadecimal: a lone digit would be the character.
+        let down = self
+            .tell(&format!("hatari-event keydown {scancode:#04x}"))
+            .await?;
+        let held = self.runs_for(HELD_FOR).await;
+        // Whatever came of the press: no key is left down.
+        let up = self
+            .tell(&format!("hatari-event keyup {scancode:#04x}"))
+            .await?;
+        held?;
+        if [&down, &up]
+            .iter()
+            .any(|told| told.contains("unrecognized event"))
+        {
+            return Err(format!(
+                "Hatari did not take the key:\n{}",
+                said(&(down + &up))
+            ));
         }
         Ok(())
+    }
+
+    /// Wait until the running machine has made so many frames.
+    async fn runs_for(&mut self, frames: u64) -> Result<(), String> {
+        let mut first = None;
+        // The fifo is read once a frame: that many questions are more than enough.
+        for _ in 0..10 * frames {
+            let told = self.tell("hatari-debug e VBL").await?;
+            let now =
+                decimal(&told).ok_or_else(|| format!("the frame cannot be read in:\n{told}"))?;
+            if now >= *first.get_or_insert(now) + frames {
+                return Ok(());
+            }
+        }
+        Err(format!("the machine did not make {frames} frames"))
+    }
+
+    /// Give the running machine a line by the fifo, and what Hatari wrote until it had it.
+    async fn tell(&mut self, line: &str) -> Result<String, String> {
+        let (runs, stopped) = (self.marker(), self.marker());
+        let from = self.output.end();
+        if self.send(&format!("{line}\nhatari-debug e {runs}")) != Ok(true) {
+            return Err(self.unasked().await);
+        }
+        match self.answer(from, runs).await {
+            Ok(told) => return Ok(told),
+            Err(Silence::Ended(status)) => return Err(self.fell(status).await),
+            Err(Silence::Mute) => {}
+        }
+        // Its debugger answers instead when it was opened by hand, from the window.
+        let asked = self.write(&format!("e {stopped}")).await;
+        self.answered(asked, from, stopped).await?;
+        self.frozen = true;
+        Err(
+            "the debugger was opened by hand: the machine is frozen there, and will have \
+             what it was given once it runs"
+                .into(),
+        )
     }
 
     /// Copy a floppy image into the session's folder, once another Hatari has read it. For an
