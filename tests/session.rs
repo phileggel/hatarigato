@@ -54,6 +54,7 @@ registers() {{
 statesave() {{ gzip -nc mem > "$1"; echo "INFO : Memory state file saved: $1"; }}
 stateload() {{ gzip -dc "$1" > mem; echo "INFO : Memory state file restored: $1"; }}
 step() {{ [ -n "$loading" ] && stateload "$loading"; loading=; }}
+event() {{ echo "$1 $2" >> events; }}
 setopt() {{ echo "INFO : Inserted disk '$1' to drive A:."; }}
 mfp() {{
     for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
@@ -104,9 +105,11 @@ mkfifo "$fifo"
 exec 3<>"$fifo"
 {first}
 while read -r _ word value <&3; do
+    # A frame goes by between two lines.
+    [ "$value" = VBL ] && {{ frame=$((${{frame:-100}} + 1)); value=$frame; }}
     [ "$word" = e ] && value "$value"
     [ "$word" = b ] && {{ printf '1. CPU breakpoint condition(s) matched 1 times.\n\t%s\n' "$value"; debugger; }}
-    [ "$word" = quit ] && quit
+    case $word in keydown | keyup) event "$word" "$value" ;; quit) quit ;; esac
 done
 "#
         );
@@ -1523,4 +1526,93 @@ fn a_floppy_that_could_not_be_tried_is_not_called_a_bad_one() {
     );
     assert!(refused.contains("tos.img: No such file"), "{refused}");
     server.call("registers", json!({})).unwrap();
+}
+
+#[test]
+fn a_key_is_pressed_and_released_on_a_running_machine() {
+    let hatari = False::sound();
+    let press = |code: &str| json!({ "scancode": code });
+    let mut server = hatari.server();
+    let refused = server.call("press_key", press("0x39")).unwrap_err();
+    assert_eq!(refused, "no session is up");
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    let done = server.call("press_key", press("0x5")).unwrap();
+    assert_eq!(done, json!({"scancode": "0x05", "state": "running"}));
+    // Hatari takes a lone digit for a character.
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x05\nkeyup 0x05\n");
+    for none in [
+        "0x00", "0x45", "0x5f", "0x73", "0x80", "0x139", "57", "a", "",
+    ] {
+        let refused = server.call("press_key", press(none)).unwrap_err();
+        assert!(refused.contains("is no key of an ST"), "{none}: {refused}");
+    }
+    server.call("freeze", json!({})).unwrap();
+    let refused = server.call("press_key", press("0x39")).unwrap_err();
+    assert_eq!(refused, "the machine is frozen");
+    assert_eq!(fs::read_to_string(folder.join("events")).unwrap(), events);
+
+    let hatari = False::with(
+        SOUND,
+        "event() { echo \"ERROR: unrecognized event: '$1'\"; }",
+        "exit 0",
+    );
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let refused = server.call("press_key", press("0x39")).unwrap_err();
+    assert!(
+        refused.starts_with("Hatari did not take the key:\nERROR: unrecognized"),
+        "{refused}"
+    );
+    server.call("freeze", json!({})).unwrap();
+}
+
+#[test]
+fn a_key_is_held_for_frames_and_never_left_down() {
+    // An error of another matter is no refusal of the key.
+    let noisy = "event() { echo \"$1 $2 ${frame:-100}\" >> events; echo 'ERROR: another matter'; }";
+    let hatari = False::with(SOUND, noisy, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap();
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39 100\nkeyup 0x39 106\n");
+
+    // A machine that makes no frame.
+    let still = "event() { echo \"$1 $2\" >> events; }
+        value() { case $value in $frame) set -- 100 ;; esac; printf '= %%1 (bin), #%d (dec), $%x (hex)\\n' \"$1\" \"$1\"; }";
+    let hatari = False::with(SOUND, still, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    let refused = server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap_err();
+    assert_eq!(refused, "the machine did not make 5 frames");
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39\nkeyup 0x39\n");
+}
+
+#[test]
+fn a_debugger_opened_by_hand_as_a_key_is_pressed_costs_no_session() {
+    let by_hand = "event() { [ -n \"$once\" ] || { once=1; debugger; }; }";
+    let hatari = False::with(SOUND, by_hand, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let refused = server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap_err();
+    assert!(
+        refused.starts_with("the debugger was opened by hand"),
+        "{refused}"
+    );
+    server.call("registers", json!({})).unwrap();
+    server.call("resume", json!({})).unwrap();
 }

@@ -12,17 +12,17 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
    fresh `main`.
 2. **Prove the gap.** Write the check that will hold the change, and see it red.
 3. **Build** the least that turns it green.
-4. **Run it for real.** For the driver or a tool:
+4. **Run it for real.** For a tool:
    `TOS=<image> xvfb-run -a cargo test -- --ignored`. Ask where a ROM image is
    if none is known. A step that was not run is reported as not run.
 5. **Review.** Commit, so that new files are read too, then one `/code-review medium` of the
    branch. Settle each finding as `CLAUDE.md` says, and read the diff for what its rule 2
    bans.
-6. **Land.** One commit, its corrections as fixups. For the driver or a tool, run step 4
+6. **Land.** One commit, its corrections as fixups. For a tool, run step 4
    again on the last commit, with nothing left uncommitted. Push the branch, where the
    hook runs the gate, and open the pull request that closes the issue. Its body holds one
    line per finding of the review, with what became of it, or `review: no finding`; for
-   the driver or a tool, also that live run: the command, with `TOS=<image>` and never the
+   a tool, also that live run: the command, with `TOS=<image>` and never the
    image's path, the counts of tests passed and failed, and the commit. A later push
    brings the body up to date, with a new live run. Move the issue to In review. Once
    `Quality` is green, on the pull request and on the head of `main` (except for what repairs it), the live run of the

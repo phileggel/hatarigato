@@ -40,9 +40,7 @@ and this file and the project's documents hold only what is this project's own.
 - The gate is the pre-push hook: `cargo fmt --check`, `cargo clippy` with no warning,
   `cargo test`, and `ruff` and the tests for what is in Python. Once per clone:
   `git config core.hooksPath .githooks`. The `Quality` workflow runs the same on GitHub.
-- The Python driver is what the Rust server is ported from. A change that ports a part of
-  it removes that part.
-- A change to the driver or to a tool is also run on a real Hatari:
+- A change to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a cargo test -- --ignored`.
 - Every change, once committed and before it is pushed, gets one `/code-review medium`:
   code, a script or a document. Each finding is reproduced, by a test seen red where one
@@ -55,8 +53,8 @@ and this file and the project's documents hold only what is this project's own.
   the client can cause; a `SAFETY` comment that a caller breaks; a test that cannot fail.
 - The branch is pushed and a pull request opened under the commit's title, naming the
   issue it closes when it has one (`Closes #n`). Its body holds one line per finding of
-  the review, with what became of it, or `review: no finding`. For a change to the driver
-  or to a tool, it also holds the live run made on the pushed commit: the command, with
+  the review, with what became of it, or `review: no finding`. For a change to a tool,
+  it also holds the live run made on the pushed commit: the command, with
   `TOS=<image>` and never the image's path, the counts of tests passed and failed, and
   that commit. A later push brings the body up to date, with a new live run. Once the gate
   and `Quality` are green, the live run of the last commit has no failure and every
