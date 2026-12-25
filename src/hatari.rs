@@ -484,6 +484,7 @@ impl Hatari {
 
     /// Let the frozen machine run again.
     pub async fn resume(&mut self) -> Result<(), String> {
+        self.go_fast(false).await?;
         let marker = self.marker();
         let from = self.output.end();
         // The fifo is read by the running machine alone: its answer says that it runs.
@@ -492,6 +493,15 @@ impl Hatari {
         self.answered(asked, from, marker).await?;
         self.frozen = false;
         Ok(())
+    }
+
+    /// Have the frozen machine run as fast as the computer allows, or at its own speed. Hatari
+    /// then only leaves out its wait between two frames: the machine is the same.
+    async fn go_fast(&mut self, fast: bool) -> Result<(), String> {
+        // Told each time: it can be changed by hand, from the window.
+        let how = if fast { "yes" } else { "no" };
+        let command = format!("setopt --fast-forward {how}");
+        self.ask(&command).await.map(drop)
     }
 
     /// Let the frozen machine run until a condition is met, or for so many frames, and say
@@ -523,6 +533,7 @@ impl Hatari {
     }
 
     async fn run(&mut self, condition: &str, frames: u16) -> Result<bool, String> {
+        self.go_fast(true).await?;
         // The breakpoints are numbered from 1, once none is left.
         self.ask("b all").await?;
         let command = format!("b {condition} :once");
@@ -2150,7 +2161,7 @@ mod tests {
         assert!(hatari.ask("b").await.unwrap().contains(none));
 
         // Dropped on its way, as a cancelled call is.
-        let run = hatari.run_until("pc = 1", 500);
+        let run = hatari.run_until("pc = 1", 60000);
         timeout(Duration::from_millis(300), run).await.unwrap_err();
         assert!(!hatari.frozen);
         hatari.halt().await.unwrap();
@@ -2164,7 +2175,7 @@ mod tests {
     async fn a_run_that_ends_as_it_is_cancelled_leaves_nothing_behind() {
         let mut hatari = started().await;
         hatari.freeze().await.unwrap();
-        let run = hatari.run_until("pc = 1", 5);
+        let run = hatari.run_until("pc = 1", 100);
         timeout(Duration::from_millis(20), run).await.unwrap_err();
         // The limit is reached, and what Hatari wrote of it is not read yet.
         std::thread::sleep(Duration::from_millis(500));
@@ -2179,6 +2190,75 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS"]
+    async fn a_run_at_full_speed_is_the_same_and_takes_less_time() {
+        async fn slowly(hatari: &mut Hatari, frames: u64) {
+            let last = hatari.frame().await.unwrap() + frames - 1;
+            hatari.ask("setopt --fast-forward no").await.unwrap();
+            hatari.ask(&format!("b VBL > {last} :once")).await.unwrap();
+            let from = hatari.output.end();
+            assert!(hatari.write("c").await);
+            assert!(hatari.written(from, &[MATCHED]).await.is_ok());
+        }
+        let mut hatari = started().await;
+        // Each frame shows another colour.
+        let program = "$21 $fc $00 $07 $00 $30 $00 $70 $46 $fc $23 $00 $60 $fe";
+        hatari.freeze().await.unwrap();
+        hatari
+            .ask("w $70030 $52 $40 $31 $c0 $82 $40 $4e $73")
+            .await
+            .unwrap();
+        hatari.resume().await.unwrap();
+        run(&mut hatari, program).await.unwrap();
+        hatari.freeze().await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let state = folder.path().join("a.sav");
+        hatari.save_state(&state).await.unwrap();
+        let mut seen = Vec::new();
+        for at_its_own in [true, false] {
+            hatari.load_state(&state).await.unwrap();
+            let begun = std::time::Instant::now();
+            if at_its_own {
+                slowly(&mut hatari, 500).await;
+            } else {
+                hatari.run_until("pc = 1", 500).await.unwrap();
+            }
+            let took = begun.elapsed();
+            let mut pictures = Vec::new();
+            if at_its_own {
+                slowly(&mut hatari, 1).await;
+                for _ in 0..20 {
+                    let base = hatari.base().await.unwrap();
+                    slowly(&mut hatari, 1).await;
+                    pictures.push(hatari.shown(base).await.unwrap());
+                }
+            } else {
+                let kept = hatari.capture_frames(20).await.unwrap();
+                pictures.extend(kept.into_iter().map(|one| one.png));
+            }
+            assert_eq!(pictures.len(), 20);
+            let ram = hatari.read_memory(0, 1 << 20).await.unwrap();
+            let registers = serde_json::to_string(&hatari.registers().await.unwrap()).unwrap();
+            seen.push((took, pictures, ram, registers));
+        }
+        assert!(
+            seen[1].0 * 3 < seen[0].0,
+            "{:?}, {:?}",
+            seen[0].0,
+            seen[1].0
+        );
+        assert!(seen[0].1 == seen[1].1, "the pictures differ");
+        assert!(seen[0].2 == seen[1].2, "the memory differs");
+        assert_eq!(seen[0].3, seen[1].3);
+
+        // Resumed, it is at its own speed again.
+        hatari.resume().await.unwrap();
+        let begun = std::time::Instant::now();
+        hatari.runs_for(50).await.unwrap();
+        assert!(begun.elapsed() > Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
     async fn a_machine_reset_during_a_run_is_told() {
         let mut hatari = started().await;
         hatari.freeze().await.unwrap();
@@ -2187,7 +2267,7 @@ mod tests {
             sleep(Duration::from_millis(500)).await;
             fs::write(fifo, "hatari-shortcut warmreset\n").unwrap();
         });
-        let why = hatari.run_until("pc = 1", 200).await.unwrap_err();
+        let why = hatari.run_until("pc = 1", 5000).await.unwrap_err();
         assert!(why.starts_with("the machine was reset"), "{why}");
         reset.await.unwrap();
         hatari.registers().await.unwrap();

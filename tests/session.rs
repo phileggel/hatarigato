@@ -94,7 +94,10 @@ debugger() {{
             statesave) statesave "$what" ;;
             stateload) loading=$what ;;
             s) step ;;
-            setopt) setopt "${{what#--disk-a }}" ;;
+            setopt) case $what in
+                --disk-a*) setopt "${{what#--disk-a }}" ;;
+                *) echo "$what" >> "$0.speed" ;;
+            esac ;;
             savebin | loadbin)
                 set -- $(echo "$what" | tr -d '$')
                 case $word in
@@ -2389,4 +2392,35 @@ fn a_cancelled_capture_of_code_leaves_the_symbols() {
     server.call("registers", json!({})).unwrap();
     let asked = fs::read_to_string(hatari.path("hatari.symbols")).unwrap();
     assert_eq!(asked, "new\nfree\nsymbols\n");
+}
+
+#[test]
+fn a_run_goes_at_full_speed_and_a_resumed_machine_at_its_own() {
+    // The third run does not end.
+    let twice = "hit() { ran=$((${ran:-0} + 1)); [ $ran -lt 3 ] || return 1; \
+                 echo '2. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, twice, "exit 0");
+    let mut server = frozen(&hatari);
+    let speed = || fs::read_to_string(hatari.path("hatari.speed")).unwrap_or_default();
+    assert_eq!(speed(), "");
+    let run = json!({"condition": "pc = 0", "frames": 5});
+    server.call("run_until", run.clone()).unwrap();
+    server.call("run_until", run.clone()).unwrap();
+    // Told each time: it can be changed by hand, from the window.
+    let told = "--fast-forward yes\n".repeat(2);
+    assert_eq!(speed(), told);
+    server.call("resume", json!({})).unwrap();
+    let told = told + "--fast-forward no\n";
+    assert_eq!(speed(), told);
+
+    // One that is cancelled leaves nothing of it to the machine that is resumed.
+    server.call("freeze", json!({})).unwrap();
+    let call = json!({"name": "run_until", "arguments": run});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    server.call("resume", json!({})).unwrap();
+    assert_eq!(speed(), told + "--fast-forward yes\n--fast-forward no\n");
 }

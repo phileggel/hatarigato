@@ -6,7 +6,7 @@ mod common;
 
 use std::env;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Server, children, gone};
 use serde_json::{Value, json};
@@ -238,9 +238,14 @@ fn the_machine_stops_where_its_condition_is_met_or_at_its_limit() {
     }
     assert_eq!([frames[0] + 50, frames[1] + 50], [frames[1], frames[2]]);
 
-    // Longer than Hatari may take to answer.
-    let never = json!({"condition": "pc = 1", "frames": 600});
-    assert_eq!(server.call("run_until", never).unwrap()["met"], false);
+    // Longer than Hatari may take to answer, however fast this computer is.
+    let longer = [10_000, 30_000, 65_000].into_iter().any(|frames| {
+        let begun = Instant::now();
+        let never = json!({"condition": "pc = 1", "frames": frames});
+        assert_eq!(server.call("run_until", never).unwrap()["met"], false);
+        begun.elapsed() > Duration::from_secs(11)
+    });
+    assert!(longer, "no run was longer than an answer");
 
     for (condition, said) in [
         ("nonsense = 1", "invalid variable/register/symbol name"),
