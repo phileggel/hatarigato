@@ -1182,6 +1182,10 @@ fn a_script_that_never_ends_is_stopped() {
         for (text, why) in [
             ("\nwhile true do end", "script:2: the script takes too long"),
             (
+                "\ntable.sort({3, 1, 2}, function(a, b) while true do end end)",
+                "script:2: the script takes too long",
+            ),
+            (
                 "\nreturn ('a'):rep(60):find(('a*'):rep(30) .. 'b')",
                 "script:2: the script takes too long",
             ),
@@ -1308,6 +1312,98 @@ fn a_script_gives_a_number_as_it_is() {
     let same = "return tostring(1) .. tostring(nil) .. ('%d%%p%s'):format(2, true)";
     let done = server.call("script", json!({ "script": same })).unwrap();
     assert_eq!(done["returned"], "1nil2%ptrue");
+}
+
+#[test]
+fn a_script_sorts_a_list_the_same_each_time() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let run = |server: &mut Server, text: &str| server.call("script", json!({"script": text}));
+    // The first, the 250th and the last are the least: Lua's own sort splits such a list badly,
+    // and then looks at the clock.
+    let text = r#"
+        local list = {}
+        for i = 1, 1000 do
+            local least = i == 1 or i == 250 or i == 1000
+            list[i] = {key = least and 0 or i % 5 + 1, id = i}
+        end
+        table.sort(list, function(a, b) return a.key < b.key end)
+        local ids = {}
+        for i, one in ipairs(list) do ids[i] = one.id end
+        return ids"#;
+    let mut sorted: Vec<u32> = (1..=1000).collect();
+    sorted.sort_by_key(|id| match id {
+        1 | 250 | 1000 => 0,
+        id => id % 5 + 1,
+    });
+    for _ in 0..3 {
+        assert_eq!(run(&mut server, text).unwrap()["returned"], json!(sorted));
+    }
+
+    for (text, returned) in [
+        (
+            "local t = {3, 1.5, -2, 2^63, 9007199254740993, 9007199254740992.0, 1} \
+             table.sort(t) return t",
+            json!([
+                -2,
+                1,
+                1.5,
+                3,
+                9007199254740992.0,
+                9007199254740993u64,
+                2f64.powi(63)
+            ]),
+        ),
+        (
+            "local t = {'b', 'a\\0b', 'B', 'a'} table.sort(t) return {t[1], t[3], t[4], #t[2]}",
+            json!(["B", "a\0b", "b", 1]),
+        ),
+        (
+            "local t = {1, 3, 2} table.sort(t, function(a, b) return a > b end) return t",
+            json!([3, 2, 1]),
+        ),
+        ("local t = {} table.sort(t) return t", json!([])),
+        (
+            "local t = {} for i = 1, 100000 do t[i] = 'x' end t[100000] = 'a' \
+             table.sort(t) return {t[1], t[2], #t}",
+            json!(["a", "x", 100000]),
+        ),
+    ] {
+        let done = run(&mut server, text).unwrap_or_else(|why| panic!("{text}: {why}"));
+        assert_eq!(done["returned"], returned, "{text}");
+    }
+
+    for (text, why) in [
+        (
+            "\nlocal t = {1, 2, 3}\ntable.sort(t, function(a, b)\nreturn a.x < b.x end)",
+            "script:4: attempt to index a number value (local 'a')",
+        ),
+        (
+            "\ntable.sort({3, 1, 2}, function(a, b) error('no order') end)",
+            "script:2: no order",
+        ),
+        (
+            "\ntable.sort({1, 'a'})",
+            "script:2: attempt to compare string with number",
+        ),
+        (
+            "\ntable.sort({{}, {}})",
+            "script:2: attempt to compare two table values",
+        ),
+        (
+            "\ntable.sort({1, 0/0, 0})",
+            "script:2: a value that is not a number has no order",
+        ),
+        (
+            "\ntable.sort({1, 2, 3}, function(a, b) return true end)",
+            "script:2: the comparison of a sort contradicts itself",
+        ),
+    ] {
+        for _ in 0..2 {
+            let refused = run(&mut server, text).unwrap_err();
+            assert_eq!(refused, format!("{why}\nThe machine is frozen."), "{text}");
+        }
+    }
 }
 
 #[test]
