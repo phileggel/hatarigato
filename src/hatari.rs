@@ -2253,6 +2253,10 @@ mod tests {
             let from = hatari.output.end();
             assert!(hatari.write("c").await);
             assert!(hatari.written(from, &[MATCHED]).await.is_ok());
+            // Its debugger goes on writing as it opens: all of it is before this answer.
+            let (marker, from) = (hatari.marker(), hatari.output.end());
+            assert!(hatari.write(&format!("e {marker}")).await);
+            assert!(hatari.answer(from, marker).await.is_ok());
         }
         let mut hatari = started().await;
         // Each frame shows another colour.
