@@ -14,8 +14,10 @@ keeping ends as a script or a test in the project that needed it.
 A Lua script given to `script` can be kept and run again. From the same saved state it
 proves what the machine does from there, with that ROM image and that version of Hatari.
 From a new boot it proves less: two boots do not run alike, so its result can differ. The
-same holds from a saved state while the machine uses the floppy drive. The state is a file
-beside the script: without it, the script alone replays nothing.
+same holds from a saved state while the machine uses the floppy drive, and for a script that
+uses the keys or the mouse: they reach the running machine at a moment that the clock of the
+computer sets. The state is a file beside the script: without it, the script alone replays
+nothing.
 
 ## Tools
 

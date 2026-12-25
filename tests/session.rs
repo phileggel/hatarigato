@@ -1088,6 +1088,155 @@ fn a_script_does_what_the_tools_do_and_answers_what_it_returns() {
 }
 
 #[test]
+fn a_script_plays_a_scenario_with_keys_floppy_states_and_captures() {
+    let plays = "hit() { echo 'ym write data reg=0x7 val=0x38 pc=70038'; \
+                 echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, plays, "exit 0");
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    let text = format!(
+        r#"local here = "{}"
+        insert_floppy(here .. "disk.st")
+        press_key(0x39)
+        freeze()
+        insert_floppy(here .. "disk.st")
+        write_memory(0x70000, "a")
+        save_state(here .. "a.sav")
+        write_memory(0x70000, "b")
+        load_state(here .. "a.sav")
+        capture(here .. "a.png")
+        return {{held = read_memory(0x70000, 1), pictures = capture_frames(here .. "frames", 3),
+                 writes = capture_sound(here .. "a.txt", 2)}}"#,
+        hatari.path("")
+    );
+    let done = server.call("script", json!({"script": text})).unwrap();
+    let pictures = json!([{"file": "0001.png", "first": 1, "frames": 3}]);
+    let returned = json!({"held": "a", "pictures": pictures, "writes": 2});
+    assert_eq!(done, json!({"returned": returned}));
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39\nkeyup 0x39\n");
+    let sound = fs::read_to_string(hatari.path("a.txt")).unwrap();
+    assert_eq!(sound, "1 7 0x38\n2 7 0x38\n");
+    for png in ["a.png", "frames/0001.png"] {
+        let png = fs::read(hatari.path(png)).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+    }
+}
+
+#[test]
+fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let (there, none) = (hatari.path("disk.st"), hatari.path("none/a"));
+    let at = json!({"x": 1, "y": 1, "x_address": "0x70000", "y_address": "0x70002"});
+    let of = |file: &str| json!({ "file": file });
+    let sound = |frames: u32| json!({"file": hatari.path("new"), "frames": frames});
+    let frames = |folder: &str, frames: u32| json!({"folder": folder, "frames": frames});
+    let calls = [
+        ("press_key", json!({"scancode": "0x39"}), "(0x39)".into()),
+        ("press_key", json!({"scancode": "0x45"}), "(0x45)".into()),
+        ("move_mouse", json!({"x": 1, "y": 0}), "(1, 0)".into()),
+        ("move_mouse", json!({"x": 0, "y": 3201}), "(0, 3201)".into()),
+        ("point_mouse", at, "(1, 1, 0x70000, 0x70002)".into()),
+        (
+            "mouse_button",
+            json!({"button": "right", "action": "release"}),
+            "('right', 'release')".into(),
+        ),
+        ("insert_floppy", of(&none), format!("('{none}')")),
+        ("save_state", of(&there), format!("('{there}')")),
+        ("load_state", of(&there), format!("('{there}')")),
+        ("capture", of(&there), format!("('{there}')")),
+        (
+            "capture_frames",
+            frames(&there, 1),
+            format!("('{there}', 1)"),
+        ),
+        (
+            "capture_frames",
+            frames(&none, 1501),
+            format!("('{none}', 1501)"),
+        ),
+        (
+            "capture_sound",
+            sound(0),
+            format!("('{}', 0)", hatari.path("new")),
+        ),
+    ];
+    let mut both = 0;
+    for state in ["running", "frozen"] {
+        for (tool, request, call) in &calls {
+            // What the two of them take is another test's.
+            let Err(refused) = server.call(tool, request.clone()) else {
+                assert_eq!((*tool, state), ("press_key", "running"));
+                continue;
+            };
+            let text = json!({"script": format!("\n{tool}{call}")});
+            let why = server.call("script", text).unwrap_err();
+            assert_eq!(why, format!("script:2: {refused}\nThe machine is {state}."));
+            both += 1;
+        }
+        if state == "running" {
+            server.call("freeze", json!({})).unwrap();
+        }
+    }
+    assert_eq!(both, 2 * calls.len() - 1);
+    let middle = json!({"script": "mouse_button('middle', 'click')"});
+    let refused = server.call("script", middle).unwrap_err();
+    assert!(refused.contains("unknown variant `middle`"), "{refused}");
+}
+
+#[test]
+fn a_script_writes_so_many_files_and_runs_so_many_frames_and_no_more() {
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let file = hatari.path("");
+    let ever = format!("for i = 1, 200 do capture('{file}' .. i .. '.png') end");
+    let refused = server.call("script", json!({"script": ever})).unwrap_err();
+    let why = "script:1: the script makes more than 100 calls that write a file";
+    assert_eq!(refused, format!("{why}\nThe machine is frozen."));
+    assert!(fs::exists(hatari.path("100.png")).unwrap());
+    assert!(!fs::exists(hatari.path("101.png")).unwrap());
+
+    let long = format!("capture_sound('{file}a.txt', 65535)");
+    let refused = server.call("script", json!({"script": long})).unwrap_err();
+    let why = "script:1: the script asks for more than 65535 frames";
+    assert_eq!(refused, format!("{why}\nThe machine is frozen."));
+}
+
+#[test]
+fn a_script_uses_the_keys_and_the_mouse_so_many_times_and_no_more() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let ever = json!({"script": "\nfor i = 1, 2000 do press_key(0x39) end"});
+    let refused = server.call("script", ever).unwrap_err();
+    let why = "script:2: the script uses the keys and the mouse more than 1000 times";
+    assert_eq!(refused, format!("{why}\nThe machine is running."));
+}
+
+#[test]
+fn a_script_cancelled_in_a_capture_keeps_no_picture() {
+    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let mut server = frozen(&hatari);
+    let folder = hatari.path("new");
+    let text = format!("capture_frames('{folder}', 5)");
+    let call = json!({"name": "script", "arguments": {"script": text}});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(fs::exists(&folder).unwrap());
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    let refused = server.call("freeze", json!({})).unwrap_err();
+    assert_eq!(refused, "the machine is frozen");
+    assert!(!fs::exists(&folder).unwrap());
+}
+
+#[test]
 fn a_script_that_fails_says_at_which_line_and_why() {
     let hatari = False::sound();
     let mut server = frozen(&hatari);
@@ -1221,10 +1370,11 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
     assert_eq!(
         there,
         json!({"returned": [
-        "_G", "_VERSION", "assert", "error", "freeze", "hardware", "ipairs", "math", "pairs",
-        "rawequal", "rawget", "rawlen", "rawset", "read_memory", "registers", "resume",
-        "run_until", "select", "string", "table", "tonumber", "tostring", "type",
-        "write_memory"]})
+        "_G", "_VERSION", "assert", "capture", "capture_frames", "capture_sound", "error",
+        "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "math", "mouse_button",
+        "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
+        "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
+        "string", "table", "tonumber", "tostring", "type", "write_memory"]})
     );
 }
 

@@ -5,7 +5,7 @@ mod script;
 
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -376,6 +376,89 @@ async fn run_until(
     }
 }
 
+async fn press_key(hatari: &mut Hatari, scancode: &str) -> Result<u8, String> {
+    let scancode = key(scancode)?;
+    hatari.press_key(scancode).await?;
+    Ok(scancode)
+}
+
+async fn move_mouse(hatari: &mut Hatari, x: i32, y: i32) -> Result<(), String> {
+    if !(-FAR..=FAR).contains(&x) || !(-FAR..=FAR).contains(&y) {
+        return Err(format!("a move is of {FAR} pixels at most each way"));
+    }
+    hatari.move_mouse(x, y).await
+}
+
+async fn mouse_button(hatari: &mut Hatari, button: &Button, action: &Action) -> Result<(), String> {
+    let button = match button {
+        Button::Left => hatari::LEFT,
+        Button::Right => hatari::RIGHT,
+    };
+    match action {
+        Action::Click => hatari.click(button).await,
+        Action::Press => hatari.press_button(button, true).await,
+        Action::Release => hatari.press_button(button, false).await,
+    }
+}
+
+async fn insert_floppy(
+    hatari: &mut Hatari,
+    file: &Path,
+    context: &RequestContext<RoleServer>,
+) -> Result<(), String> {
+    let tried = tokio::select! {
+        tried = hatari.tried(file) => tried?,
+        () = context.ct.cancelled() => return Err("cancelled".into()),
+    };
+    hatari.insert_floppy(&tried).await
+}
+
+async fn capture_frames(
+    hatari: &mut Hatari,
+    folder: &Path,
+    frames: u16,
+    context: &RequestContext<RoleServer>,
+) -> Result<Vec<Shown>, String> {
+    if !(1..=CAPTURED).contains(&frames) {
+        return Err(format!("frames: 1 to {CAPTURED} are captured"));
+    }
+    let mut folder = Folder::new(folder)?;
+    let shown = tokio::select! {
+        done = hatari.capture_frames(frames) => done?,
+        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+    };
+    let name = |first: u16| format!("{first:04}.png");
+    for one in &shown {
+        folder.keep(&name(one.first), &one.png)?;
+    }
+    folder.done();
+    let pictures = shown.iter().map(|one| Shown {
+        file: name(one.first),
+        first: one.first,
+        frames: one.frames,
+    });
+    Ok(pictures.collect())
+}
+
+/// Gives how many writes the file holds.
+async fn capture_sound(
+    hatari: &mut Hatari,
+    file: &Path,
+    frames: u16,
+    context: &RequestContext<RoleServer>,
+) -> Result<usize, String> {
+    if frames == 0 {
+        return Err("frames: 0 leaves the machine no time to play".into());
+    }
+    writable(file)?;
+    let sounds = tokio::select! {
+        done = hatari.capture_sound(frames) => done?,
+        () = context.ct.cancelled() => return hatari.halt().await.and(Err("cancelled".into())),
+    };
+    keep(file, sounds.as_bytes())?;
+    Ok(sounds.lines().count())
+}
+
 /// An error can be the end of Hatari: no session is left for the next call.
 fn over<T>(session: &mut Option<Hatari>, done: Result<T, String>) -> Result<T, String> {
     if done.is_err() && session.as_mut().is_some_and(Hatari::ended) {
@@ -493,9 +576,8 @@ impl Hatarigato {
     ) -> Result<Json<Pressed>, String> {
         let mut session = self.session.lock().await;
         expect(&mut session, false).await?;
-        let scancode = key(&request.scancode)?;
-        let done = session.as_mut().unwrap().press_key(scancode).await;
-        over(&mut session, done)?;
+        let done = press_key(session.as_mut().unwrap(), &request.scancode).await;
+        let scancode = over(&mut session, done)?;
         Ok(Json(Pressed {
             scancode: format!("{scancode:#04x}"),
             state: State::Running,
@@ -515,28 +597,10 @@ impl Hatarigato {
     ) -> Result<Json<Pictures>, String> {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
-        if !(1..=CAPTURED).contains(&request.frames) {
-            return Err(format!("frames: 1 to {CAPTURED} are captured"));
-        }
-        let mut folder = Folder::new(&request.folder)?;
         let hatari = session.as_mut().unwrap();
-        let done = tokio::select! {
-            done = hatari.capture_frames(request.frames) => done,
-            () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
-        };
-        let shown = over(&mut session, done)?;
-        let name = |first: u16| format!("{first:04}.png");
-        for one in &shown {
-            folder.keep(&name(one.first), &one.png)?;
-        }
-        folder.done();
-        let pictures = shown.iter().map(|one| Shown {
-            file: name(one.first),
-            first: one.first,
-            frames: one.frames,
-        });
+        let done = capture_frames(hatari, &request.folder, request.frames, &context).await;
         Ok(Json(Pictures {
-            pictures: pictures.collect(),
+            pictures: over(&mut session, done)?,
             state: State::Frozen,
         }))
     }
@@ -556,20 +620,11 @@ impl Hatarigato {
     ) -> Result<Json<Sounds>, String> {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
-        if request.frames == 0 {
-            return Err("frames: 0 leaves the machine no time to play".into());
-        }
-        writable(&request.file)?;
         let hatari = session.as_mut().unwrap();
-        let done = tokio::select! {
-            done = hatari.capture_sound(request.frames) => done,
-            () = context.ct.cancelled() => hatari.halt().await.and(Err("cancelled".into())),
-        };
-        let sounds = over(&mut session, done)?;
-        keep(&request.file, sounds.as_bytes())?;
+        let done = capture_sound(hatari, &request.file, request.frames, &context).await;
         Ok(Json(Sounds {
+            writes: over(&mut session, done)?,
             file: request.file,
-            writes: sounds.lines().count(),
             state: State::Frozen,
         }))
     }
@@ -585,10 +640,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, false).await?;
         let (x, y) = (request.x, request.y);
-        if !(-FAR..=FAR).contains(&x) || !(-FAR..=FAR).contains(&y) {
-            return Err(format!("a move is of {FAR} pixels at most each way"));
-        }
-        let done = session.as_mut().unwrap().move_mouse(x, y).await;
+        let done = move_mouse(session.as_mut().unwrap(), x, y).await;
         over(&mut session, done)?;
         Ok(Json(Moved {
             x,
@@ -628,15 +680,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, false).await?;
         let hatari = session.as_mut().unwrap();
-        let button = match request.button {
-            Button::Left => hatari::LEFT,
-            Button::Right => hatari::RIGHT,
-        };
-        let done = match request.action {
-            Action::Click => hatari.click(button).await,
-            Action::Press => hatari.press_button(button, true).await,
-            Action::Release => hatari.press_button(button, false).await,
-        };
+        let done = mouse_button(hatari, &request.button, &request.action).await;
         over(&mut session, done)?;
         Ok(Json(Pushed {
             button: request.button,
@@ -657,11 +701,7 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         up(&mut session).await?;
         let hatari = session.as_mut().unwrap();
-        let tried = tokio::select! {
-            tried = hatari.tried(&request.file) => tried?,
-            () = context.ct.cancelled() => return Err("cancelled".into()),
-        };
-        let done = hatari.insert_floppy(&tried).await;
+        let done = insert_floppy(hatari, &request.file, &context).await;
         over(&mut session, done)?;
         let frozen = session.as_ref().unwrap().frozen;
         Ok(Json(Kept {
@@ -683,11 +723,23 @@ impl Hatarigato {
     /// `registers()` has the numbers `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, `hardware()` has
     /// each value by its address, and `run_until` returns whether the condition was met.
     ///
-    /// It has the `string`, `table` and `math` libraries, without `math.random`, and neither
-    /// files nor `print`, `pcall` or `setmetatable`. The first call that is refused ends it. One
-    /// that takes too long, too much memory, more than 10000 calls or 65535 frames is stopped,
-    /// and what it did to the machine stays. It returns at most 1 MiB, and no table or function
-    /// where a text is needed.
+    /// It has these too, which take what the tools take, in this order: `press_key(scancode)`,
+    /// `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
+    /// action)`, `insert_floppy(file)`, `save_state(file)`, `load_state(file)`, `capture(file)`,
+    /// `capture_frames(folder, frames)`, which returns the list of the pictures, each with
+    /// `file`, `first` and `frames`, and `capture_sound(file, frames)`, which returns how many
+    /// writes it kept. A script reaches no other file.
+    ///
+    /// The keys and the mouse reach the running machine at a moment that the clock of this
+    /// computer sets: a script that uses them may not give the same result each time, even from
+    /// the same saved state.
+    ///
+    /// It has the `string`, `table` and `math` libraries, without `math.random`, and no `print`,
+    /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too
+    /// long, too much memory, more than 10000 calls, 1000 of them for the keys and the mouse and
+    /// 100 that write a file, or more than 65535 frames is stopped. What it did to the machine
+    /// stays, and so do its files. Cancelled, it releases the buttons it left down. It returns at
+    /// most 1 MiB, and no table or function where a text is needed.
     #[tool]
     async fn script(
         &self,
