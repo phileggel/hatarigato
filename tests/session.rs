@@ -2110,6 +2110,36 @@ fn the_code_that_ran_is_kept_by_ranges() {
 }
 
 #[test]
+fn code_is_looked_for_in_the_rom_from_its_start_on() {
+    let empty = "profile() { [ $1 != addresses ] || echo 'Disassembled last 0 (of active 4)'; }";
+    let hatari = False::with(SOUND, empty, "exit 0");
+    // Below $e00000 there is nothing: Hatari would take it for the end.
+    let mut image = vec![0; 0x40000];
+    image[..12].copy_from_slice(&[0x60, 0x2e, 1, 6, 0, 0xe0, 0, 0x30, 0, 0xe0, 0, 0]);
+    fs::write(hatari.path("tos.img"), image).unwrap();
+    let mut server = frozen(&hatari);
+    let request = ask_code(&hatari, "0xe00004", 0x100);
+    server.call("capture_code", request).unwrap();
+    let asked = fs::read_to_string(hatari.path("hatari.profiled")).unwrap();
+    assert_eq!(asked, "on\noff\naddresses $e00000\n");
+}
+
+#[test]
+fn code_is_not_told_on_a_machine_whose_instructions_are_longer() {
+    let hatari = False::with(SOUND, PROFILE, "exit 0");
+    for machine in ["tt", "falcon"] {
+        let mut server = hatari.server();
+        let mut request = hatari.request();
+        request["machine"] = json!(machine);
+        server.call("start", request).unwrap();
+        server.call("freeze", json!({})).unwrap();
+        let refused = server.call("capture_code", ask_code(&hatari, "0x70000", 2));
+        assert!(refused.unwrap_err().contains("not on a TT or a Falcon"));
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
 fn a_profile_that_is_not_whole_is_refused() {
     for said in [
         "",

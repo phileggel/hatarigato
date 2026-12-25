@@ -679,6 +679,7 @@ impl Hatarigato {
 
     /// Run the frozen machine to its next frame, then for so many whole ones, and keep in a new
     /// file which code ran in a part of its memory: what is not there did not run in that time.
+    /// Not on a TT or a Falcon.
     /// A line is a range that was executed whole, by address: its start, and the first address
     /// after its end, such as `0x00070000 0x0007000a`. An instruction is as long as it is once
     /// the machine is frozen: code that was written over since can be told a few bytes longer or

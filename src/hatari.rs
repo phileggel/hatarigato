@@ -739,6 +739,11 @@ impl Hatari {
         part: Range<u32>,
         frames: u16,
     ) -> Result<Vec<Range<u32>>, String> {
+        if matches!(self.machine, Machine::Tt | Machine::Falcon) {
+            return Err(
+                "which code ran is told on a machine with a 68000, not on a TT or a Falcon".into(),
+            );
+        }
         self.next_frame().await?;
         self.ask("profile on").await?;
         let mut done = self.run_until("pc = 1", frames).await.map(drop);
@@ -747,8 +752,11 @@ impl Hatari {
             self.ask("profile off").await?;
         }
         let mut ran: Vec<Range<u32>> = Vec::new();
-        // One that starts before can end inside.
-        let mut from = part.start.saturating_sub(LONGEST - 2) & !1;
+        // One that starts before can end inside. Below the ROM Hatari can have no memory, and would
+        // say that the profile ends there.
+        let rom = self.rom.as_ref().map_or(0, |rom| rom.start as u32);
+        let least = if part.start >= rom { rom } else { 0 };
+        let mut from = part.start.saturating_sub(LONGEST - 2).max(least) & !1;
         while done.is_ok() && from < part.end {
             let told = self.ask(&format!("profile addresses ${from:x}")).await?;
             let Some((page, last)) = profiled(&told) else {
