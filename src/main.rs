@@ -736,10 +736,10 @@ impl Hatarigato {
     ///
     /// It has the `string`, `table` and `math` libraries, without `math.random`, and no `print`,
     /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too
-    /// long, too much memory, more than 10000 calls, 65535 frames or 100 calls that write a file
-    /// is stopped. What it did to the machine stays, and so do its files. Cancelled, it leaves
-    /// no button of the mouse down. It returns at most 1 MiB, and no table or function
-    /// where a text is needed.
+    /// long, too much memory, more than 10000 calls, 1000 of them for the keys and the mouse and
+    /// 100 that write a file, or more than 65535 frames is stopped. What it did to the machine
+    /// stays, and so do its files. Cancelled, it releases the buttons it left down. It returns at
+    /// most 1 MiB, and no table or function where a text is needed.
     #[tool]
     async fn script(
         &self,

@@ -251,7 +251,7 @@ pub struct Hatari {
     memory_kib: u32,
     window: bool,
     /// The buttons of the mouse that are down.
-    held: u8,
+    pub held: u8,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -956,23 +956,26 @@ impl Hatari {
         done
     }
 
-    /// Release the buttons of the mouse that are down. A frozen machine is told once it runs.
-    pub async fn release(&mut self) -> Result<(), String> {
+    /// Release the buttons of the mouse that are down, except those to keep. A frozen machine is
+    /// told once it runs.
+    pub async fn release(&mut self, keep: u8) -> Result<(), String> {
+        let mut done = Ok(());
         for button in [LEFT, RIGHT] {
-            if self.held & button == 0 {
+            if self.held & !keep & button == 0 {
                 continue;
             }
-            if self.frozen {
-                self.mouse()
-                    .await?
-                    .button(number(button), false)
-                    .map_err(no_window)?;
+            let released = if self.frozen {
                 self.held ^= button;
+                match self.mouse().await {
+                    Ok(mouse) => mouse.button(number(button), false).map_err(no_window),
+                    Err(why) => Err(why),
+                }
             } else {
-                self.press_button(button, false).await?;
-            }
+                self.press_button(button, false).await
+            };
+            done = done.and(released);
         }
-        Ok(())
+        done
     }
 
     fn can_push(&self, button: u8, down: bool) -> Result<(), String> {
@@ -2271,6 +2274,23 @@ mod tests {
             );
         }
         assert!(hatari.press_button(LEFT, false).await.is_err());
+        run(&mut hatari, &format!("$11 $fc $00 $08 $fc $02 {program}"))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        all_up(&mut hatari).await;
+
+        // Both are released, though the machine is told of neither.
+        for button in [LEFT, RIGHT] {
+            hatari.press_button(button, true).await.unwrap();
+        }
+        run(&mut hatari, &format!("$11 $fc $00 $12 $fc $02 {program}"))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let refused = hatari.release(0).await.unwrap_err();
+        assert!(refused.starts_with("the machine was told nothing"));
+        assert_eq!(hatari.held, 0);
         run(&mut hatari, &format!("$11 $fc $00 $08 $fc $02 {program}"))
             .await
             .unwrap();

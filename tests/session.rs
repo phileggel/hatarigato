@@ -1208,6 +1208,17 @@ fn a_script_writes_so_many_files_and_runs_so_many_frames_and_no_more() {
 }
 
 #[test]
+fn a_script_uses_the_keys_and_the_mouse_so_many_times_and_no_more() {
+    let hatari = False::sound();
+    let mut server = hatari.server();
+    server.call("start", hatari.request()).unwrap();
+    let ever = json!({"script": "\nfor i = 1, 2000 do press_key(0x39) end"});
+    let refused = server.call("script", ever).unwrap_err();
+    let why = "script:2: the script uses the keys and the mouse more than 1000 times";
+    assert_eq!(refused, format!("{why}\nThe machine is running."));
+}
+
+#[test]
 fn a_script_cancelled_in_a_capture_keeps_no_picture() {
     let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
     let mut server = frozen(&hatari);

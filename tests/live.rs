@@ -466,6 +466,9 @@ fn a_script_plays_a_scenario_that_the_machine_receives() {
     for ends in ["while true do end", "freeze() run_until('pc = 1', 60000)"] {
         let frozen = ends.starts_with("freeze");
         let _ = server.call("resume", json!({}));
+        // This one is the client's own, for a drag, and stays.
+        let own = |action: &str| json!({"button": "right", "action": action});
+        server.call("mouse_button", own("press")).unwrap();
         let text = format!("mouse_button('left', 'press') {ends}");
         let call = json!({"name": "script", "arguments": {"script": text}});
         server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
@@ -481,12 +484,13 @@ fn a_script_plays_a_scenario_that_the_machine_receives() {
         let up = json!({"button": "left", "action": "release"});
         let refused = server.call("mouse_button", up).unwrap_err();
         assert_eq!(refused, "the button is not down");
+        server.call("mouse_button", own("release")).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         server.call("freeze", json!({})).unwrap();
         let log = json!({"address": "0x61000", "length": 512});
         let log = server.call("read_memory", log).unwrap();
         let log = log["bytes"].as_str().unwrap().trim_end_matches('0');
-        assert!(log.contains("fa"), "{log}");
+        assert!(log.contains("fb"), "{log}");
         assert!(log.ends_with("f8"), "{log}");
     }
 }

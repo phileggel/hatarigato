@@ -41,6 +41,10 @@ const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
 
+/// How many calls may use the keys and the mouse: each takes the time of the machine, up to a
+/// few seconds.
+const INPUTS: u32 = 1000;
+
 /// How many calls may write a file: a capture of frames can take fifty megabytes.
 const FILES: u32 = 100;
 
@@ -76,6 +80,7 @@ pub async fn run(
     context: &RequestContext<RoleServer>,
 ) -> Result<Value, String> {
     up(session).await?;
+    let held = session.as_ref().unwrap().held;
     let broken = |why: io::Error| format!("the script has no process: {why}");
     let mut child = Command::new("/proc/self/exe")
         .arg(ARGUMENT)
@@ -123,17 +128,16 @@ pub async fn run(
     }
     .await;
     let _ = child.kill().await;
-    let mut why = match done {
+    // Nobody is told that the script left a button down, even one that ended just before.
+    let mut released = Ok(());
+    if context.ct.is_cancelled() && up(session).await.is_ok() {
+        released = session.as_mut().unwrap().release(held).await;
+        released = over(session, released);
+    }
+    let why = match released.and(done) {
         Ok(value) => return Ok(value),
         Err(why) => why,
     };
-    // Nobody is told that the script left a button down.
-    if context.ct.is_cancelled() && up(session).await.is_ok() {
-        let released = session.as_mut().unwrap().release().await;
-        if let Err(held) = over(session, released) {
-            why = held;
-        }
-    }
     // One that a call lost is told already. Another can have ended since the last call.
     if session.is_none() {
         return Err(why);
@@ -148,6 +152,7 @@ pub async fn run(
 /// What a script has used of what it may, over all its calls.
 #[derive(Default)]
 struct Used {
+    inputs: u32,
     frames: u64,
     files: u32,
 }
@@ -166,6 +171,17 @@ async fn call_on(
         | Said::PointMouse(..)
         | Said::MouseButton(..) => expect(session, false).await?,
         _ => expect(session, true).await?,
+    }
+    if matches!(
+        call,
+        Said::PressKey(_) | Said::MoveMouse(..) | Said::PointMouse(..) | Said::MouseButton(..)
+    ) {
+        used.inputs += 1;
+        if used.inputs > INPUTS {
+            return Err(format!(
+                "the script uses the keys and the mouse more than {INPUTS} times"
+            ));
+        }
     }
     // Hatari's copy of a floppy stays as long as the session.
     if matches!(
