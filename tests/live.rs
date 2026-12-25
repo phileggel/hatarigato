@@ -494,3 +494,56 @@ fn a_script_plays_a_scenario_that_the_machine_receives() {
         assert!(log.ends_with("f8"), "{log}");
     }
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn the_code_that_ran_is_told_from_the_code_that_did_not() {
+    let held = tempfile::tempdir().unwrap();
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    std::thread::sleep(Duration::from_secs(2));
+    // The timer's vector starts each program, for ever. The first jumps over $70004 to $70008,
+    // and its longest instruction is there. The second is 3000 `nop`, more than a page of
+    // Hatari's profile.
+    let text = format!(
+        r#"local here = "{}/"
+        freeze()
+        save_state(here .. "a.sav")
+        local function ran(name, at, program, from, length)
+            load_state(here .. "a.sav")
+            write_memory(at, program)
+            write_memory(0x114, string.pack(">I4", at))
+            assert(run_until(("pc = $%x"):format(at), 50))
+            return capture_code(here .. name, from, length, 3)
+        end
+        local branch = "\x70\x00\x67\x04\x4e\x71\x4e\x71\x23\xfc\x12\x34\x56\x78\x00\x06\x00\x00\x60\xec"
+        local long = ("\x4e\x71"):rep(3000) .. "\x60\x00\xe8\x8e"
+        return {{ran("one", 0x70000, branch, 0x70000, 0x1000), ran("two", 0x70000, branch, 0x70000, 0x1000),
+                ran("part", 0x70000, branch, 0x7000a, 4), ran("long", 0x40000, long, 0x3f000, 0x10000),
+                ran("none", 0x40000, long, 0x70000, 0x1000)}}"#,
+        held.path().display()
+    );
+    let done = server.call("script", json!({"script": text})).unwrap();
+    assert_eq!(done["returned"], json!([2, 2, 1, 1, 0]));
+    let kept = |name: &str| fs::read_to_string(held.path().join(name)).unwrap();
+    assert_eq!(
+        kept("one"),
+        "0x00070000 0x00070004\n0x00070008 0x00070014\n"
+    );
+    assert_eq!(kept("two"), kept("one"));
+    assert_eq!(kept("part"), "0x0007000a 0x0007000e\n");
+    assert_eq!(kept("long"), "0x00040000 0x00041774\n");
+    assert_eq!(kept("none"), "");
+
+    // The machine's own code, in ROM, is the same each time from the same state.
+    let base = fs::read(tos()).unwrap()[8..12].to_vec();
+    let base = u32::from_be_bytes(base.try_into().unwrap());
+    for name in ["rom one", "rom two"] {
+        let state = json!({"file": held.path().join("a.sav")});
+        server.call("load_state", state).unwrap();
+        let request = json!({"file": held.path().join(name), "address": format!("{base:#x}"),
+            "length": 0x10000, "frames": 25});
+        let done = server.call("capture_code", request).unwrap();
+        assert!(done["ranges"].as_u64().unwrap() > 10);
+    }
+    assert_eq!(kept("rom one"), kept("rom two"));
+}

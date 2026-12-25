@@ -55,6 +55,7 @@ statesave() {{ gzip -nc mem > "$1"; echo "INFO : Memory state file saved: $1"; }
 stateload() {{ gzip -dc "$1" > mem; echo "INFO : Memory state file restored: $1"; }}
 step() {{ [ -n "$loading" ] && stateload "$loading"; loading=; }}
 event() {{ echo "$1 $2" >> events; }}
+profile() {{ :; }}
 setopt() {{ echo "INFO : Inserted disk '$1' to drive A:."; }}
 mfp() {{
     for name in "Active Edge" "Data Direction" "Interrupt A Enable" "Interrupt B Enable" \
@@ -87,6 +88,7 @@ debugger() {{
             r) registers ;;
             info) mfp ;;
             trace) echo "$what" >> "$0.traced" ;;
+            profile) echo "$what" >> "$0.profiled"; profile $what ;;
             statesave) statesave "$what" ;;
             stateload) loading=$what ;;
             s) step ;;
@@ -1134,9 +1136,21 @@ fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
     let at = json!({"x": 1, "y": 1, "x_address": "0x70000", "y_address": "0x70002"});
     let of = |file: &str| json!({ "file": file });
     let sound = |frames: u32| json!({"file": hatari.path("new"), "frames": frames});
+    let code = |address: &str, frames: u32| json!({"file": hatari.path("new"), "address": address, "length": 2, "frames": frames});
     let frames = |folder: &str, frames: u32| json!({"folder": folder, "frames": frames});
+    let new = hatari.path("new");
     let calls = [
         ("press_key", json!({"scancode": "0x39"}), "(0x39)".into()),
+        (
+            "capture_code",
+            code("0x70000", 0),
+            format!("('{new}', 0x70000, 2, 0)"),
+        ),
+        (
+            "capture_code",
+            code("0xa00000", 1),
+            format!("('{new}', 0xa00000, 2, 1)"),
+        ),
         ("press_key", json!({"scancode": "0x45"}), "(0x45)".into()),
         ("move_mouse", json!({"x": 1, "y": 0}), "(1, 0)".into()),
         ("move_mouse", json!({"x": 0, "y": 3201}), "(0, 3201)".into()),
@@ -1370,8 +1384,8 @@ fn a_script_reaches_nothing_but_the_session_and_is_the_same_each_time() {
     assert_eq!(
         there,
         json!({"returned": [
-        "_G", "_VERSION", "assert", "capture", "capture_frames", "capture_sound", "error",
-        "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "math", "mouse_button",
+        "_G", "_VERSION", "assert", "capture", "capture_code", "capture_frames",
+        "capture_sound", "error", "freeze", "hardware", "insert_floppy", "ipairs", "load_state", "math", "mouse_button",
         "move_mouse", "pairs", "point_mouse", "press_key", "rawequal", "rawget", "rawlen",
         "rawset", "read_memory", "registers", "resume", "run_until", "save_state", "select",
         "string", "table", "tonumber", "tostring", "type", "write_memory"]})
@@ -2056,4 +2070,80 @@ fn a_cancelled_capture_of_sound_keeps_nothing_and_leaves_no_trace() {
     assert!(!fs::exists(hatari.path("a")).unwrap());
     let traced = fs::read_to_string(hatari.path("hatari.traced")).unwrap();
     assert_eq!(traced, "psg_write\nnone\n");
+}
+
+fn ask_code(hatari: &False, address: &str, length: u32) -> Value {
+    json!({"file": hatari.path("a"), "address": address, "length": length, "frames": 2})
+}
+
+/// A profile of two pages, in the words of Hatari.
+const PROFILE: &str = r##"
+profile() {
+    case $2 in
+        \$6fff8) echo "# disassembly with profile data"
+            echo "0006fffe 203c 1234 5678           move.l #\$12345678,d0               0.00% (1, 12, 0, 0)"
+            echo "a_name:"
+            echo "00070004 4e71                     nop                                0.00% (1, 4, 0, 0)"
+            echo "[...]"
+            echo "Disassembled 2 (of active 4) CPU addresses." ;;
+        \$70006) echo "00070008 23fc 1234 5678 0001 0000 move.l #\$12345678,\$00010000 [12345678] 0.00% (1, 28, 0, 0)"
+            echo "00070012 60fe                     bra.b #\$fe == \$00070012 (T)       62.43% (435579, 5226948, 0, 0)"
+            echo "Disassembled last 2 (of active 4) CPU addresses, wrapping..." ;;
+    esac
+}"##;
+
+#[test]
+fn the_code_that_ran_is_kept_by_ranges() {
+    let hatari = False::with(SOUND, PROFILE, "exit 0");
+    let mut server = frozen(&hatari);
+    let done = server.call("capture_code", ask_code(&hatari, "0x70000", 0x13));
+    assert_eq!(
+        done.unwrap(),
+        json!({"file": hatari.path("a"), "ranges": 2, "state": "frozen"})
+    );
+    let kept = fs::read_to_string(hatari.path("a")).unwrap();
+    assert_eq!(kept, "0x00070000 0x00070006\n0x00070008 0x00070013\n");
+    let asked = fs::read_to_string(hatari.path("hatari.profiled")).unwrap();
+    assert_eq!(asked, "on\noff\naddresses $6fff8\naddresses $70006\n");
+    let again = server.call("capture_code", ask_code(&hatari, "0x70000", 2));
+    assert!(again.unwrap_err().contains("already there"));
+}
+
+#[test]
+fn a_profile_that_is_not_whole_is_refused() {
+    for said in [
+        "",
+        "Disassembled 2 (of active 4) CPU addresses.",
+        "Disassembled last nothing",
+    ] {
+        let short = format!("profile() {{ [ $1 = on ] || echo '{said}'; }}");
+        let hatari = False::with(SOUND, &short, "exit 0");
+        let mut server = frozen(&hatari);
+        let refused = server.call("capture_code", ask_code(&hatari, "0x70000", 2));
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("the profile cannot be read in:"));
+        assert!(!fs::exists(hatari.path("a")).unwrap());
+        server.call("registers", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_cancelled_capture_of_code_keeps_nothing_and_leaves_no_profile() {
+    let once = "hit() { [ -z \"$ran\" ] || return 1; ran=1; \
+                echo '1. CPU breakpoint condition(s) matched 1 times.'; }";
+    let hatari = False::with(SOUND, once, "exit 0");
+    let mut server = frozen(&hatari);
+    let call = json!({"name": "capture_code", "arguments": ask_code(&hatari, "0x70000", 2)});
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
+    std::thread::sleep(Duration::from_millis(600));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+    }));
+    assert_eq!(
+        server.call("freeze", json!({})).unwrap_err(),
+        "the machine is frozen"
+    );
+    assert!(!fs::exists(hatari.path("a")).unwrap());
+    let asked = fs::read_to_string(hatari.path("hatari.profiled")).unwrap();
+    assert_eq!(asked, "on\noff\n");
 }

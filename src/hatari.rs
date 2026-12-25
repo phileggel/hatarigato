@@ -101,6 +101,13 @@ pub const RIGHT: u8 = 1;
 const SETTLED: u32 = 25;
 const TRIES: u32 = 8;
 
+/// Hatari's own settings. It gives a profile by pages of so many lines, which are to fit in what
+/// is kept of its output.
+const CONFIGURED: &str = "[Debugger]\nnDisasmLines = 1000\n";
+
+/// The most bytes that an instruction of the 68000 takes.
+const LONGEST: u32 = 10;
+
 /// The most characters a file of sounds holds: more than a million writes.
 const SOUNDS: usize = 16 << 20;
 
@@ -282,6 +289,11 @@ impl Hatari {
             .prefix("hatarigato-")
             .tempdir()
             .map_err(|why| format!("no folder for the session: {why}"))?;
+        // Its HOME, below, is the session's folder.
+        let settled = folder.path().join(".config/hatari");
+        fs::create_dir_all(&settled)
+            .and_then(|()| fs::write(settled.join("hatari.cfg"), CONFIGURED))
+            .map_err(|why| format!("no settings for the session: {why}"))?;
         let fifo = folder.path().join("fifo");
         let (reader, writer) = io::pipe().map_err(|why| format!("no pipe: {why}"))?;
         let stderr = writer
@@ -576,12 +588,14 @@ impl Hatari {
         Ok(matched(1))
     }
 
-    /// Freeze a machine left in the middle of a run, and leave it no breakpoint and no trace.
+    /// Freeze a machine left in the middle of a run, and leave it no breakpoint, no trace and
+    /// no profile.
     pub async fn halt(&mut self) -> Result<(), String> {
         if !self.frozen {
             self.freeze().await?;
         }
         self.trace(None).await?;
+        self.ask("profile off").await?;
         self.ask("b all").await.map(drop)
     }
 
@@ -716,6 +730,48 @@ impl Hatari {
             }
         }
         Ok(sounds)
+    }
+
+    /// Run the frozen machine to its next frame, then for so many whole ones, and give the ranges
+    /// of a part of its memory that were executed: each its start, and the address after its end.
+    pub async fn capture_code(
+        &mut self,
+        part: Range<u32>,
+        frames: u16,
+    ) -> Result<Vec<Range<u32>>, String> {
+        self.next_frame().await?;
+        self.ask("profile on").await?;
+        let mut done = self.run_until("pc = 1", frames).await.map(drop);
+        // One that failed may have lost Hatari, and has said so.
+        if self.frozen && !self.ended() {
+            self.ask("profile off").await?;
+        }
+        let mut ran: Vec<Range<u32>> = Vec::new();
+        // One that starts before can end inside.
+        let mut from = part.start.saturating_sub(LONGEST - 2) & !1;
+        while done.is_ok() && from < part.end {
+            let told = self.ask(&format!("profile addresses ${from:x}")).await?;
+            let Some((page, last)) = profiled(&told) else {
+                done = Err(format!(
+                    "the profile cannot be read in:\n{}",
+                    excerpt(&told)
+                ));
+                break;
+            };
+            for one in &page {
+                let (start, end) = (one.start.max(part.start), one.end.min(part.end));
+                match ran.last_mut() {
+                    _ if start >= end => {}
+                    Some(before) if start <= before.end => before.end = before.end.max(end),
+                    _ => ran.push(start..end),
+                }
+            }
+            match page.last() {
+                Some(one) if !last => from = one.start + 2,
+                _ => break,
+            }
+        }
+        done.map(|()| ran)
     }
 
     async fn next_frame(&mut self) -> Result<(), String> {
@@ -1523,6 +1579,42 @@ fn packets(mut bytes: &[u8]) -> impl Iterator<Item = (u8, i32, i32)> {
             }
         }
     })
+}
+
+/// The instructions in a page of a profile, by address, and whether it is the last one. None when
+/// it does not hold as many as it says.
+fn profiled(told: &str) -> Option<(Vec<Range<u32>>, bool)> {
+    let end = told.lines().find_map(|l| l.strip_prefix("Disassembled "))?;
+    let (count, last) = match end.strip_prefix("last ") {
+        Some(count) => (count, true),
+        None => (end, false),
+    };
+    let count: usize = count.split(' ').next()?.parse().ok()?;
+    let page: Vec<_> = told.lines().filter_map(instruction).collect();
+    (page.len() == count).then_some((page, last))
+}
+
+/// Where the instruction of a line of disassembly is: eight digits, then its words by four, in a
+/// column of its own.
+fn instruction(line: &str) -> Option<Range<u32>> {
+    let (address, rest) = line.split_at_checked(8)?;
+    let start = u32::from_str_radix(address, 16).ok()?;
+    let words = rest.strip_prefix(' ')?.get(..25)?.split_whitespace();
+    let words = words.map(|word| {
+        u16::from_str_radix(word, 16)
+            .ok()
+            .filter(|_| word.len() == 4)
+    });
+    let words = words.collect::<Option<Vec<_>>>()?.len();
+    (words > 0).then(|| start..start + 2 * words as u32)
+}
+
+/// The start of what Hatari said, to show in a refusal.
+fn excerpt(told: &str) -> String {
+    told.lines()
+        .take(SHOWN_LINES)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The register and the value in a write to the sound chip, as Hatari traces it.
