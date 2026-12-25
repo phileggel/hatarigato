@@ -69,6 +69,9 @@ const TAKEN: &str = "condition(s) added:";
 /// What it writes, traced, for each value that a register of the sound chip takes.
 const WRITTEN: &str = "ym write data reg=";
 
+/// What it writes when the program resets that chip, whose registers then lose their values.
+const RESET: &str = "ym reset";
+
 /// What it writes when it takes a floppy image.
 const INSERTED: &str = "Inserted disk '";
 
@@ -695,6 +698,11 @@ impl Hatari {
             let told = self.output.whole(from).ok_or_else(|| {
                 format!("frame {frame} has more writes to the sound chip than can be followed")
             })?;
+            if told.lines().any(|line| line.starts_with(RESET)) {
+                return Err(format!(
+                    "the machine resets the sound chip in frame {frame}, which is no write"
+                ));
+            }
             for line in told.lines().filter(|line| line.contains(WRITTEN)) {
                 let (register, value) = sound(line).ok_or_else(|| {
                     format!("a write to the sound chip cannot be read in: {line}")
@@ -1367,10 +1375,9 @@ impl Output {
         kept.dropped + kept.text.len()
     }
 
-    /// All that was written from a point on, unless a part of it was let go.
+    /// All that was written from a point on, unless it is more than what is always kept.
     fn whole(&self, from: usize) -> Option<String> {
-        let kept = self.kept.lock().unwrap();
-        Some(kept.text[from.checked_sub(kept.dropped)?..].into())
+        (self.end() - from <= KEPT).then(|| self.since(from))
     }
 
     fn since(&self, from: usize) -> String {
@@ -2410,5 +2417,13 @@ mod tests {
         let from = hatari.output.end();
         hatari.run_until("pc = 1", 3).await.unwrap();
         assert!(!hatari.output.since(from).contains("ym write"));
+
+        // Each frame resets the chips.
+        hatari.ask("w $70030 $4e $70 $4e $73").await.unwrap();
+        let refused = hatari.capture_sound(2).await.unwrap_err();
+        assert!(
+            refused.contains("resets the sound chip in frame 1"),
+            "{refused}"
+        );
     }
 }

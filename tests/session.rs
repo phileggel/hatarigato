@@ -1770,6 +1770,12 @@ fn sounds_that_are_not_whole_are_refused() {
             "yes 'ym write data reg=0x7 val=0x38 pc=70038' | head -n 20000",
             "frame 1 has more writes",
         ),
+        // It can still be there whole, but would not be after other calls.
+        (
+            "yes 'ym write data reg=0x7 val=0x38 pc=70038' | head -n 7000",
+            "frame 1 has more writes",
+        ),
+        ("echo 'ym reset video_cyc=240'", "resets the sound chip"),
         ("echo 'ym write data reg=0x7 val='", "cannot be read in"),
     ] {
         let hatari = False::with(SOUND, &format!("hit() {{ {plays}; {matched}; }}"), "exit 0");
