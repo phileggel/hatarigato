@@ -510,11 +510,14 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, false).await?;
         let hatari = session.as_mut().unwrap();
-        let left = matches!(request.button, Button::Left);
+        let button = match request.button {
+            Button::Left => hatari::LEFT,
+            Button::Right => hatari::RIGHT,
+        };
         let done = match request.action {
-            Action::Click => hatari.click(left).await,
-            Action::Press => hatari.press_button(left, true).await,
-            Action::Release => hatari.press_button(left, false).await,
+            Action::Click => hatari.click(button).await,
+            Action::Press => hatari.press_button(button, true).await,
+            Action::Release => hatari.press_button(button, false).await,
         };
         over(&mut session, done)?;
         Ok(Json(Pushed {

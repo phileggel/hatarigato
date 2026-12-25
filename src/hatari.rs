@@ -83,6 +83,10 @@ const HELD_FOR: u64 = 5;
 const STEP: i32 = 32;
 const FRAME: Duration = Duration::from_millis(20);
 
+/// The buttons of the mouse, as the keyboard chip tells them.
+pub const LEFT: u8 = 2;
+pub const RIGHT: u8 = 1;
+
 /// How many frames the machine has to be told of the mouse, and how many times a program has to
 /// bring its pointer where it is asked.
 const SETTLED: u32 = 25;
@@ -227,6 +231,8 @@ pub struct Hatari {
     tos: PathBuf,
     memory_kib: u32,
     window: bool,
+    /// The buttons of the mouse that are down.
+    held: u8,
     pub frozen: bool,
     marker: u32,
     /// The addresses of its RAM and, when the image says where it goes, of its ROM.
@@ -328,6 +334,7 @@ impl Hatari {
             tos: tos.clone(),
             memory_kib: settings.memory_kib,
             window: settings.window,
+            held: 0,
             frozen: false,
             marker: 0,
             ram: 0..u64::from(settings.memory_kib) * 1024,
@@ -822,37 +829,62 @@ impl Hatari {
     }
 
     /// Press a button of the running machine's mouse, hold it for a few frames, and release it.
-    pub async fn click(&mut self, left: bool) -> Result<(), String> {
-        self.press_button(left, true).await?;
-        let held = self.runs_for(HELD_FOR).await;
-        self.press_button(left, false).await?;
-        held
+    pub async fn click(&mut self, button: u8) -> Result<(), String> {
+        self.can_push(button, true)?;
+        let mouse = self.mouse().await?;
+        self.trace(true).await?;
+        let mut done = self.push(&mouse, button, true).await;
+        if done.is_ok() {
+            done = self.runs_for(HELD_FOR).await;
+            // Whatever came of it: no button is left down.
+            let up = self.push(&mouse, button, false).await;
+            done = done.and(up);
+        }
+        // A machine that is gone or was frozen by hand is told first.
+        self.trace(false).await?;
+        done
     }
 
     /// Press or release a button of the running machine's mouse.
-    pub async fn press_button(&mut self, left: bool, down: bool) -> Result<(), String> {
+    pub async fn press_button(&mut self, button: u8, down: bool) -> Result<(), String> {
+        self.can_push(button, down)?;
         let mouse = self.mouse().await?;
-        let mut from = self.trace(true).await?;
-        let sent = mouse.button(if left { 1 } else { 3 }, down);
-        let bit = if left { 2 } else { 1 };
+        self.trace(true).await?;
+        let done = self.push(&mouse, button, down).await;
+        // A machine that is gone or was frozen by hand is told first.
+        self.trace(false).await?;
+        done
+    }
+
+    fn can_push(&self, button: u8, down: bool) -> Result<(), String> {
+        match (self.held & button != 0, down) {
+            (true, true) => Err("the button is already down".into()),
+            (false, false) => Err("the button is not down".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Press or release a button, and wait until the keyboard chip told it. One whose press was
+    /// not told is released.
+    async fn push(&mut self, mouse: &Mouse, button: u8, down: bool) -> Result<(), String> {
+        let number = if button == LEFT { 1 } else { 3 };
+        let lost = |why| format!("Hatari's window cannot be reached: {why}");
+        let mut from = self.output.end();
+        mouse.button(number, down).map_err(lost)?;
+        self.held ^= button;
         let mut told = Vec::new();
         for _ in 0..SETTLED {
             sleep(FRAME).await;
             from = self.told_by_mouse(from, &mut told);
-            if packets(&told).any(|(buttons, ..)| (buttons & bit != 0) == down) {
-                break;
+            if packets(&told).any(|(buttons, ..)| (buttons & button != 0) == down) {
+                return Ok(());
             }
         }
-        self.trace(false).await?;
-        sent.map_err(|why| format!("Hatari's window cannot be reached: {why}"))?;
-        if packets(&told).any(|(buttons, ..)| (buttons & bit != 0) == down) {
-            return Ok(());
+        if down {
+            mouse.button(number, false).map_err(lost)?;
+            self.held ^= button;
         }
-        Err(
-            "the machine was told nothing: the button may be so already, or its program may \
-             read the mouse in another way"
-                .into(),
-        )
+        Err("the machine was told nothing: its program may read the mouse in another way".into())
     }
 
     async fn mouse(&self) -> Result<Mouse, String> {
@@ -931,7 +963,11 @@ impl Hatari {
     async fn trace(&mut self, on: bool) -> Result<usize, String> {
         let from = self.output.end();
         let what = if on { "ikbd_acia" } else { "none" };
-        self.tell(&format!("hatari-debug trace {what}")).await?;
+        if self.frozen {
+            self.ask(&format!("trace {what}")).await?;
+        } else {
+            self.tell(&format!("hatari-debug trace {what}")).await?;
+        }
         Ok(from)
     }
 
@@ -1963,22 +1999,21 @@ mod tests {
             .unwrap();
 
         // A drag: each button is told, and held while the pointer moves.
-        for left in [true, false] {
-            hatari.press_button(left, true).await.unwrap();
-            let again = hatari.press_button(left, true).await.unwrap_err();
-            assert!(again.contains("the machine was told nothing"), "{again}");
+        for button in [LEFT, RIGHT] {
+            hatari.press_button(button, true).await.unwrap();
+            let again = hatari.press_button(button, true).await.unwrap_err();
+            assert_eq!(again, "the button is already down");
             let mut told = Vec::new();
             let from = hatari.output.end();
             hatari.point_mouse((100, 50), kept).await.unwrap();
             hatari.told_by_mouse(from, &mut told);
-            let held = if left { 2 } else { 1 };
             assert!(packets(&told).count() >= 2);
-            assert!(packets(&told).all(|(buttons, ..)| buttons == held));
-            hatari.press_button(left, false).await.unwrap();
+            assert!(packets(&told).all(|(buttons, ..)| buttons == button));
+            hatari.press_button(button, false).await.unwrap();
             hatari.point_mouse((161, 100), kept).await.unwrap();
         }
         let from = hatari.output.end();
-        hatari.click(true).await.unwrap();
+        hatari.click(LEFT).await.unwrap();
         let mut told = Vec::new();
         hatari.told_by_mouse(from, &mut told);
         let buttons: Vec<u8> = packets(&told).map(|(buttons, ..)| buttons).collect();
@@ -2000,5 +2035,61 @@ mod tests {
             "{refused}"
         );
         assert!(!hatari.frozen);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS and a display"]
+    async fn no_button_is_left_down() {
+        let settings = Settings {
+            tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
+            floppy: None,
+            machine: Machine::St,
+            memory_kib: 1024,
+            window: true,
+        };
+        let mut hatari = Hatari::start(&settings).await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        async fn all_up(hatari: &mut Hatari) {
+            let from = hatari.output.end();
+            hatari.move_mouse(5, 5).await.unwrap();
+            let mut told = Vec::new();
+            hatari.told_by_mouse(from, &mut told);
+            assert!(packets(&told).all(|(buttons, ..)| buttons == 0));
+        }
+        // For ever: keep each byte of the keyboard chip at $60006.
+        let program = "$08 $38 $00 $00 $fc $00 $67 $f8 $13 $f8 $fc $02 $00 $06 $00 $06 $60 $ee";
+        // The keyboard chip is told to say nothing of the mouse, and then to do so again.
+        run(&mut hatari, &format!("$11 $fc $00 $12 $fc $02 {program}"))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        for refused in [
+            hatari.click(LEFT).await,
+            hatari.press_button(LEFT, true).await,
+        ] {
+            assert!(
+                refused
+                    .unwrap_err()
+                    .starts_with("the machine was told nothing")
+            );
+        }
+        assert!(hatari.press_button(LEFT, false).await.is_err());
+        run(&mut hatari, &format!("$11 $fc $00 $08 $fc $02 {program}"))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        all_up(&mut hatari).await;
+
+        // The debugger opens as the press is told: what a hand does from the window.
+        let _ = hatari.send("hatari-debug b ( $60006 ).b = $fa :once");
+        sleep(Duration::from_millis(200)).await;
+        let refused = hatari.click(LEFT).await.unwrap_err();
+        assert!(
+            refused.starts_with("the debugger was opened by hand"),
+            "{refused}"
+        );
+        assert!(hatari.frozen);
+        hatari.resume().await.unwrap();
+        all_up(&mut hatari).await;
     }
 }
