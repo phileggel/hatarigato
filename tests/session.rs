@@ -1911,6 +1911,10 @@ fn the_mouse_is_refused_where_it_cannot_be_moved() {
         ("move_mouse", to(1)),
         ("point_mouse", kept),
         ("mouse_button", click("left")),
+        (
+            "mouse_button",
+            json!({"button": "left", "action": "double"}),
+        ),
     ];
     for (tool, call) in &calls {
         let refused = server.call(tool, call.clone()).unwrap_err();
@@ -1926,6 +1930,9 @@ fn the_mouse_is_refused_where_it_cannot_be_moved() {
         assert_eq!(refused, "a move is of 3200 pixels at most each way");
     }
     server.call("mouse_button", click("middle")).unwrap_err();
+    let right = json!({"button": "right", "action": "double"});
+    let refused = server.call("mouse_button", right).unwrap_err();
+    assert_eq!(refused, "only the left button is clicked twice");
     server.call("freeze", json!({})).unwrap();
     for (tool, call) in &calls {
         let refused = server.call(tool, call.clone()).unwrap_err();

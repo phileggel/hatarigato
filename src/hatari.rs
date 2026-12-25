@@ -94,6 +94,8 @@ const FRAME: Duration = Duration::from_millis(20);
 /// The trace of each byte the keyboard chip sends.
 const MOUSE: &str = "ikbd_acia";
 
+const UNTOLD: &str = "the machine was told nothing: its program may read the mouse in another way";
+
 /// The buttons of the mouse, as the keyboard chip tells them.
 pub const LEFT: u8 = 2;
 pub const RIGHT: u8 = 1;
@@ -1192,6 +1194,31 @@ impl Hatari {
         done.and(self.hold_back(false).await)
     }
 
+    /// Click the left button of the running machine's mouse twice, as fast as its desktop wants
+    /// it. Hatari counts the frames of it: 3 down, 4 up and 4 down, however fast the machine is.
+    pub async fn double_click(&mut self) -> Result<(), String> {
+        self.can_push(LEFT, true)?;
+        self.mouse().await?;
+        // It would else take a click of the last frames for the first of the two.
+        self.runs_for(8).await?;
+        let from = self.trace(Some(MOUSE)).await?;
+        let mut done = self.tell("hatari-event doubleclick").await.map(drop);
+        if done.is_ok() {
+            done = self.runs_for(16).await;
+        }
+        let mut told = Vec::new();
+        self.told_by_mouse(from, &mut told);
+        self.trace(None).await?;
+        done?;
+        let mut downs: Vec<_> = packets(&told).map(|(held, ..)| held & LEFT != 0).collect();
+        downs.dedup();
+        match downs.iter().filter(|down| **down).count() {
+            2 if downs.last() == Some(&false) => Ok(()),
+            0 => Err(UNTOLD.into()),
+            _ => Err("the machine was told something else than two clicks".into()),
+        }
+    }
+
     /// Press or release a button of the running machine's mouse.
     pub async fn press_button(&mut self, button: u8, down: bool) -> Result<(), String> {
         self.can_push(button, down)?;
@@ -1255,7 +1282,7 @@ impl Hatari {
             push_button(mouse, button, false).await?;
             self.held ^= button;
         }
-        Err("the machine was told nothing: its program may read the mouse in another way".into())
+        Err(UNTOLD.into())
     }
 
     async fn mouse(&self) -> Result<Mouse, String> {
@@ -2136,6 +2163,10 @@ fn told(status: ExitStatus) -> String {
 mod tests {
     use super::*;
 
+    /// For a test that opens a window, for as long as it lasts: another window that opens over it
+    /// takes the pointer from it, and Hatari has the machine's mouse move.
+    static DISPLAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn started() -> Hatari {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
@@ -2608,6 +2639,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS and a display"]
     async fn a_program_that_reads_the_mouse_itself_follows_it() {
+        let _alone = DISPLAY.lock().await;
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
@@ -2728,6 +2760,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a ROM image in $TOS and a display"]
     async fn no_button_is_left_down() {
+        let _alone = DISPLAY.lock().await;
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,

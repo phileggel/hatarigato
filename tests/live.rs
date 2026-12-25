@@ -6,10 +6,18 @@ mod common;
 
 use std::env;
 use std::fs;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{Server, children, gone};
 use serde_json::{Value, json};
+
+/// For a test that opens a window, for as long as it lasts: another window that opens over it takes
+/// the pointer from it, and Hatari has the machine's mouse move.
+fn alone() -> MutexGuard<'static, ()> {
+    static DISPLAY: Mutex<()> = Mutex::new(());
+    DISPLAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The ROM image, absolute: the tests do not run where the command is typed.
 fn tos() -> String {
@@ -50,6 +58,7 @@ fn a_session_with_a_floppy_is_the_same_process_a_minute_later() {
 #[test]
 #[ignore = "needs a ROM image in $TOS"]
 fn hidden_it_needs_no_display_and_shown_it_opens_one() {
+    let _alone = alone();
     let nowhere = [("DISPLAY", ""), ("WAYLAND_DISPLAY", "")];
     let mut server = Server::start_with(&nowhere);
     server.handshake();
@@ -394,6 +403,7 @@ const LISTENS: &str = "\\x41\\xf9\\x00\\x06\\x10\\x00\\x61\\x20\\x02\\x00\\x00\\
 #[test]
 #[ignore = "needs a ROM image in $TOS and a display"]
 fn a_script_plays_a_scenario_that_the_machine_receives() {
+    let _alone = alone();
     let held = tempfile::tempdir().unwrap();
     let floppy = |name: &str, mark: u8| {
         let mut held_there = vec![0; 720 * 1024];
@@ -669,5 +679,56 @@ fn a_program_of_the_floppy_starts_by_itself() {
             let runs = json!({"condition": format!("($60000).w = ${word}"), "frames": 2000});
             assert_eq!(server.call("run_until", runs).unwrap()["met"], true);
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS and a display"]
+fn a_double_click_opens_an_icon_each_time() {
+    let _alone = alone();
+    let held = tempfile::tempdir().unwrap();
+    let floppy = held.path().join("a disk.st");
+    fs::write(&floppy, common::floppy::made()).unwrap();
+    let mut server = started(json!({"tos": tos(), "floppy": floppy}));
+    server.call("freeze", json!({})).unwrap();
+    server.call("run_until", json!({"frames": 700})).unwrap();
+    server.call("resume", json!({})).unwrap();
+    // From the middle of the desktop to the icon of drive A.
+    let icon = json!({"x": -124, "y": -72});
+    server.call("move_mouse", icon).unwrap();
+    server.call("freeze", json!({})).unwrap();
+    let state = json!({"file": held.path().join("a state")});
+    server.call("save_state", state.clone()).unwrap();
+    let screen = |server: &mut Server| {
+        let at = server
+            .call("read_memory", json!({"address": "0x44e", "length": 4}))
+            .unwrap();
+        let at = format!("0x{}", at["bytes"].as_str().unwrap());
+        let shown = server.call("read_memory", json!({"address": at, "length": 32000}));
+        shown.unwrap()["bytes"].as_str().unwrap().to_owned()
+    };
+    let before = screen(&mut server);
+    let mut changed = |action: &str, wait: u32, fast: bool| {
+        server.call("load_state", state.clone()).unwrap();
+        server.call("fast_forward", json!({"on": fast})).unwrap();
+        server.call("run_until", json!({"frames": wait})).unwrap();
+        server.call("resume", json!({})).unwrap();
+        let click = json!({"button": "left", "action": action});
+        server.call("mouse_button", click).unwrap();
+        server.call("freeze", json!({})).unwrap();
+        server.call("run_until", json!({"frames": 300})).unwrap();
+        let after = screen(&mut server);
+        let pairs = before.as_bytes().iter().zip(after.as_bytes());
+        pairs.filter(|(old, new)| old != new).count()
+    };
+    // A click only selects the icon. What opens takes a good part of the screen.
+    let selected = changed("click", 1, false);
+    assert!((1..2000).contains(&selected), "{selected}");
+    for turn in 0..10 {
+        let opened = changed("double", 1 + turn, turn % 2 == 1);
+        assert!(
+            opened > 5000,
+            "turn {turn}: {opened}, and {selected} selected"
+        );
     }
 }
