@@ -14,15 +14,15 @@ use crate::{StartRequest, script, started};
 pub const ARGUMENT: &str = "run";
 
 const USAGE: &str = "usage: hatarigato run --tos <file> [--floppy <file>] [--program <path>] \
-                     [--machine <name>] [--memory-kib <size>] [--window true|false] <script.lua>";
+                     [--machine <name>] [--memory-kib <size>] [--window true|false] <script.lua> [<value>...]";
 
 /// Start the machine, run the script, write what it returns as one line of JSON, and stop the
 /// machine. Dropped before its end, it takes Hatari with it.
 pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
-    let (request, file) = asked(given).map_err(|why| format!("{why}\n{USAGE}"))?;
+    let (request, file, values) = asked(given).map_err(|why| format!("{why}\n{USAGE}"))?;
     let text = script::text(&file)?;
     let mut session = Some(started(request).await?);
-    let done = script::run(&mut session, &text, &CancellationToken::new()).await;
+    let done = script::run(&mut session, &text, &values, &CancellationToken::new()).await;
     // A Hatari that fell since the last call is told, and the script ended well all the same.
     let mut fell = None;
     if let Some(hatari) = &mut session {
@@ -42,8 +42,11 @@ pub async fn run(given: impl Iterator<Item = OsString>) -> Result<(), String> {
         .map_err(|why| format!("the answer was not written: {why}"))
 }
 
-/// The machine, as the tool `start` is asked for it, and the file of the script.
-fn asked(given: impl Iterator<Item = OsString>) -> Result<(StartRequest, PathBuf), String> {
+/// The machine, as the tool `start` is asked for it, the file of the script, and what the script
+/// is given: a text each, whatever it reads like.
+fn asked(
+    given: impl Iterator<Item = OsString>,
+) -> Result<(StartRequest, PathBuf, Vec<Value>), String> {
     let mut given = given.map(|one| {
         one.into_string()
             .map_err(|one| format!("{}: not UTF-8", Path::new(&one).display()))
@@ -65,9 +68,8 @@ fn asked(given: impl Iterator<Item = OsString>) -> Result<(StartRequest, PathBuf
             return Err(format!("{one} is given twice"));
         }
     };
-    if let Some(more) = given.next() {
-        return Err(format!("{}: nothing goes after the script", more?));
-    }
+    let values = given.map(|one| one.map(Value::String));
+    let values = values.collect::<Result<_, _>>()?;
     let request = serde_json::from_value(settings.into()).map_err(|why| why.to_string())?;
-    Ok((request, file.into()))
+    Ok((request, file.into(), values))
 }

@@ -42,6 +42,9 @@ const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
 
+/// Where the integers of Lua end.
+const INTEGERS: f64 = 9_223_372_036_854_775_808.0;
+
 /// How many calls may use the keys and the mouse: each takes the time of the machine, up to a
 /// few seconds.
 const INPUTS: u32 = 1000;
@@ -99,9 +102,22 @@ pub fn text(file: &Path) -> Result<String, String> {
 pub async fn run(
     session: &mut Option<Hatari>,
     text: &str,
+    values: &[Value],
     cancelled: &CancellationToken,
 ) -> Result<Value, String> {
     up(session).await?;
+    for (n, value) in values.iter().enumerate() {
+        let n = n + 1;
+        if !value.is_number() && !value.is_string() {
+            return Err(format!("values: number {n} is no number and no text"));
+        }
+        // Lua's integers end there, and from there on a longer one is read rounded.
+        if value.as_i64().is_none() && value.as_f64().is_some_and(|n| n.abs() >= INTEGERS) {
+            return Err(format!(
+                "values: number {n} is too large to arrive as it is"
+            ));
+        }
+    }
     let (held, fast) = {
         let hatari = session.as_ref().unwrap();
         (hatari.held, hatari.fast)
@@ -120,7 +136,7 @@ pub async fn run(
     let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
     let done = async {
         let (mut calls, mut used) = (0, Used::default());
-        let mut answer = json!(text);
+        let mut answer = json!([text, values]);
         loop {
             let line = format!("{answer}\n");
             let line = tokio::select! {
@@ -325,8 +341,8 @@ pub fn process() -> ! {
         }
         end(Err("the script takes too long".into()))
     });
-    let text = read::<String>();
-    end(evaluate(&text).map_err(|why| reason(&why)))
+    let (text, values) = read::<(String, Vec<Value>)>();
+    end(evaluate(&text, &values).map_err(|why| reason(&why)))
 }
 
 /// The processor time this process has used. Waiting for the machine takes none.
@@ -384,7 +400,7 @@ fn reason(why: &Error) -> String {
     }
 }
 
-fn evaluate(text: &str) -> mlua::Result<Value> {
+fn evaluate(text: &str, values: &[Value]) -> mlua::Result<Value> {
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::STRING | StdLib::TABLE,
         LuaOptions::default(),
@@ -613,11 +629,21 @@ fn evaluate(text: &str) -> mlua::Result<Value> {
         }
         Ok(VmState::Continue)
     })?;
-    let returned: MultiValue = lua
-        .load(text)
-        .set_name("=script")
-        .set_mode(ChunkMode::Text)
-        .eval()?;
+    let load = |text: &str| {
+        lua.load(text)
+            .set_name("=script")
+            .set_mode(ChunkMode::Text)
+            .into_function()
+    };
+    // An expression is a script too, as in Lua's own prompt.
+    let script = load(&format!("return {text}")).or_else(|_| load(text))?;
+    let values = values.iter().map(|value| match (value, value.as_i64()) {
+        (_, Some(n)) => Ok(LuaValue::Integer(n)),
+        (Value::String(text), _) => text.as_str().into_lua(&lua),
+        _ => value.as_f64().into_lua(&lua),
+    });
+    let values = values.collect::<mlua::Result<MultiValue>>()?;
+    let returned: MultiValue = script.call(values)?;
     let mut returned = returned.into_iter();
     let value = returned.next().unwrap_or(LuaValue::Nil);
     if returned.next().is_some() {
@@ -793,12 +819,11 @@ fn order(a: &LuaValue, b: &LuaValue) -> mlua::Result<cmp::Ordering> {
 
 /// An integer against a number, with nothing rounded.
 fn against(integer: i64, number: f64) -> Option<cmp::Ordering> {
-    const END: f64 = 9_223_372_036_854_775_808.0;
     if number.is_nan() {
         None
-    } else if number >= END {
+    } else if number >= INTEGERS {
         Some(cmp::Ordering::Less)
-    } else if number < -END {
+    } else if number < -INTEGERS {
         Some(cmp::Ordering::Greater)
     } else {
         let whole = number.floor();

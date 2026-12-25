@@ -20,7 +20,7 @@ use rmcp::service::RequestContext;
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
 };
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
@@ -207,6 +207,15 @@ struct ScriptRequest {
     #[serde(default, deserialize_with = "given")]
     #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
     file: Option<String>,
+    /// What the script is given, each a number or a text. It reads them with `...`, in this
+    /// order: `local state, frames = ...`.
+    #[serde(default)]
+    #[schemars(schema_with = "values")]
+    values: Vec<serde_json::Value>,
+}
+
+fn values(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array", "items": {"type": ["number", "string"]}})
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1063,7 +1072,8 @@ impl Hatarigato {
     }
 
     /// Run a Lua 5.4 script on the session, in one call, and answer what it returns: a value, a
-    /// list, or a table with names for keys. It is given as a text, or by the path of its file.
+    /// list, or a table with names for keys. It is given as a text, or by the path of its file, and
+    /// reads the `values` it is given with `...`.
     ///
     /// It has `freeze()`, `resume()`, `registers()`, `hardware()`, `run_until(condition,
     /// frames)`, `read_memory(address, length)`, `write_memory(address, bytes)` and
@@ -1108,7 +1118,7 @@ impl Hatarigato {
             (None, None) => return Err("neither script nor file is given".into()),
         };
         let mut session = self.session.lock().await;
-        match script::run(&mut session, &text, &context.ct).await {
+        match script::run(&mut session, &text, &request.values, &context.ct).await {
             Ok(returned) => Ok(Json(Returned { returned })),
             Err(why) => Err(match &*session {
                 None => why,

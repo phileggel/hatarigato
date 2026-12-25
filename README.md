@@ -76,7 +76,7 @@ reason.
 
 A scenario kept as a Lua file runs again by one command, with no agent and no MCP client:
 
-    hatarigato run --tos etos192us.img --floppy disk.st --window false scenario.lua
+    hatarigato run --tos etos192us.img --floppy disk.st --window false scenario.lua 400
 
 It starts the machine, runs the script, writes what it returns to the standard output as one
 line of JSON, and stops the machine. The exit code is 0 when the script ends well. When it is
@@ -85,13 +85,14 @@ error. Interrupted, it takes Hatari with it.
 
 The machine is set as `start` sets it, with the same defaults: `--tos`, which is needed,
 `--floppy`, `--program`, `--machine`, `--memory-kib` and `--window`. The name of the script
-comes last.
+comes after them, and what follows it is given to the script:
+[docs/lua.md](docs/lua.md#values-given-to-a-script) says how it reads it.
 
 The machine has just started when the script begins, and it is running. So a kept script
 often begins with `freeze()`, then `load_state` for a state that is kept beside it. A file
 that it writes must not be there yet: a new run needs those of the last one moved away.
 
-In an open session, the tool `script` takes the path of the same file.
+In an open session, the tool `script` takes the path of the same file, and `values`.
 
 ## Requirements
 
