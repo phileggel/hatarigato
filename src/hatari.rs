@@ -661,6 +661,82 @@ impl Hatari {
         }
     }
 
+    /// Whether these registers can be written: each one there is, with a value it can hold.
+    pub fn takes(&self, values: &BTreeMap<String, u32>) -> Result<(), String> {
+        if values.is_empty() {
+            return Err("no register is given".into());
+        }
+        // The bits of SR that a 68000 has, and those that the 68030 adds.
+        let bits = match self.machine {
+            Machine::Tt | Machine::Falcon => 0xf71f,
+            _ => 0xa71f,
+        };
+        for (name, &value) in values {
+            match name.as_bytes() {
+                [b'a' | b'd', b'0'..=b'7'] => {}
+                b"sr" if value & !bits != 0 => {
+                    return Err(format!("sr has no bit for all of 0x{value:08x}"));
+                }
+                b"sr" => {}
+                b"pc" if value % 2 == 1 => {
+                    return Err(format!("0x{value:08x} is odd: no instruction is there"));
+                }
+                b"pc" => self.holds(value, 2, false)?,
+                _ => {
+                    return Err(format!(
+                        "{name:?} is no register: there are d0 to d7, a0 to a7, pc and sr"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write registers of the frozen machine, which `takes` them, and read them all back. A
+    /// processor in a STOP is given no PC and no SR: Hatari goes on counting it as stopped, so its
+    /// next interrupt would come back four bytes too far, and SR would be set back.
+    pub async fn write_registers(
+        &mut self,
+        values: &BTreeMap<String, u32>,
+    ) -> Result<Registers, String> {
+        let stops = values.contains_key("pc") || values.contains_key("sr");
+        if stops && !self.ask("r").await?.contains("STP=0") {
+            return Err(
+                "the processor waits in a STOP instruction, which only an interrupt ends: \
+                        its pc and its sr cannot be written, and nothing was"
+                    .into(),
+            );
+        }
+        // First SR: it says which stack pointer A7 is. PC comes last, by its name.
+        let (first, rest): (Vec<_>, Vec<_>) = values.iter().partition(|(name, _)| *name == "sr");
+        for (name, value) in first.into_iter().chain(rest) {
+            self.ask(&format!("r {name}=${value:x}")).await?;
+        }
+        let held = self.registers().await?;
+        for (name, value) in values {
+            let (now, new) = match name.as_str() {
+                "sr" => (&held.sr, format!("0x{value:04x}")),
+                "pc" => (&held.pc, format!("0x{value:08x}")),
+                _ => {
+                    let many = if name.starts_with('d') {
+                        &held.d
+                    } else {
+                        &held.a
+                    };
+                    let n = usize::from(name.as_bytes()[1] - b'0');
+                    (&many[n], format!("0x{value:08x}"))
+                }
+            };
+            if *now != new {
+                return Err(format!(
+                    "the write did not land: {name} holds {now}, and not {new}. \
+                     The others were written."
+                ));
+            }
+        }
+        Ok(held)
+    }
+
     /// How the hardware of the frozen machine is set.
     pub async fn hardware(&mut self) -> Result<Hardware, String> {
         self.is_st("the hardware is read")?;

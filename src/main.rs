@@ -4,6 +4,7 @@ mod mouse;
 mod screen;
 mod script;
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,14 @@ struct WriteRequest {
     address: String,
     /// The bytes, two hexadecimal digits each, with nothing between them, such as 4e71.
     bytes: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RegistersRequest {
+    /// Each register to write, by its name, with its value in hexadecimal, such as
+    /// {"d0": "0x1", "pc": "0x70000"}.
+    values: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -970,9 +979,10 @@ impl Hatarigato {
     /// list, or a table with names for keys.
     ///
     /// It has `freeze()`, `resume()`, `registers()`, `hardware()`, `run_until(condition,
-    /// frames)`, `read_memory(address, length)` and `write_memory(address, bytes)`, which do
-    /// what the tools do. There an address is a number, bytes are a string for `string.unpack`,
-    /// `registers()` has the numbers `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, `hardware()` has
+    /// frames)`, `read_memory(address, length)`, `write_memory(address, bytes)` and
+    /// `write_registers(values)`, which do what the tools do. There an address is a number, bytes
+    /// are a string for `string.unpack`, `registers()` has the numbers `d0` to `d7`, `a0` to `a7`,
+    /// `pc` and `sr`, `write_registers` takes such a table, with those to write, `hardware()` has
     /// each value by its address, and `run_until` returns whether the condition was met.
     /// `run_until(frames)` has no condition.
     ///
@@ -1071,6 +1081,31 @@ impl Hatarigato {
         let mut session = self.session.lock().await;
         expect(&mut session, true).await?;
         let done = session.as_mut().unwrap().registers().await;
+        over(&mut session, done).map(Json)
+    }
+
+    /// Write registers of the frozen machine, `d0` to `d7`, `a0` to `a7`, `pc` and `sr`, and
+    /// answer all of them as they are then. `sr` is written first: with it, `a7` is the stack
+    /// pointer of the mode that `sr` sets. The others keep their values. The processor takes the
+    /// code at `pc` as `pc` is written: put the code there before. A processor that waits in a
+    /// `STOP` instruction is given no `pc` and no `sr`.
+    #[tool]
+    async fn write_registers(
+        &self,
+        Parameters(request): Parameters<RegistersRequest>,
+    ) -> Result<Json<Registers>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let mut values = BTreeMap::new();
+        for (name, told) in request.values {
+            let value = address(&told).map_err(|_| {
+                format!("{name}: {told:?} is no value: 0x and 8 hexadecimal digits at most")
+            })?;
+            values.insert(name, value);
+        }
+        hatari.takes(&values)?;
+        let done = hatari.write_registers(&values).await;
         over(&mut session, done).map(Json)
     }
 
