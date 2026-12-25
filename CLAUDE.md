@@ -62,13 +62,14 @@ and this file and the project's documents hold only what is this project's own.
   under that title, with the commit's body and nothing of its fixups. The owner reads no
   pull request: the review is what stands between a change and `main`.
 - A failure of the live run is never settled by running it again. One that the change
-  causes is fixed in it. So is one that it does not cause, when the cause is known and only
-  the test is at fault: the pull request says so. For any other, a cause not known or a
-  fault of the server, a `flaky` issue is filed with the output, less any local path, put
-  on the board, and fixed in a pull request of its own before the change is merged. When
-  the cause cannot be found, that pull request makes the test say what it saw, and the owner
-  decides whether the change goes on. The branch then takes in `main` and gets a live run of
-  its own.
+  causes is fixed in it. One that it does not cause is fixed in it too, in place of the
+  method's `flaky` issue, when the failure was reproduced and only the test is at fault: the
+  pull request holds the output, less any local path, the cause and how it was shown, and
+  the fix is reviewed before the merge. For any other, or in doubt, a `flaky` issue is filed
+  with that output, put on the board, and fixed in a pull request of its own before the
+  change is merged. When the cause cannot be found, that pull request makes the test say
+  what it saw, and the owner decides whether the change goes on. The branch then takes in
+  `main` and gets a live run of its own.
 - The `Quality` run of the merge commit is read too. Until it is green, nothing is merged
   except what repairs it, and no batch is tagged. A red one comes first: its cause is
   fixed, or a `flaky` issue is filed and fixed.
