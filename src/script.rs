@@ -4,7 +4,8 @@
 
 use std::cmp;
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Stdio, exit};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,14 +18,13 @@ use mlua::{
     Error, FromLuaMulti, Function, HookTriggers, IntoLua, IntoLuaMulti, Lua, LuaOptions,
     MultiValue, StdLib, Table, Value as LuaValue, VmState,
 };
-use rmcp::RoleServer;
-use rmcp::service::RequestContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
-use crate::hatari::Hatari;
+use crate::hatari::{Hatari, readable};
 use crate::{
     Action, Button, bytes, capture_calls, capture_changes, capture_code, capture_frames,
     capture_sound, expect, hex, insert_floppy, mouse_button, move_mouse, over, press_key,
@@ -80,11 +80,26 @@ enum Said {
     Failed(String),
 }
 
+/// The text of a script that is kept in a file.
+pub fn text(file: &Path) -> Result<String, String> {
+    let refused = |why: io::Error| format!("{}: {why}", file.display());
+    let mut text = String::new();
+    File::open(readable(file)?)
+        .map_err(refused)?
+        .take(MEMORY as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(refused)?;
+    if text.len() > MEMORY {
+        return Err(format!("{}: too long for a script", file.display()));
+    }
+    Ok(text)
+}
+
 /// Run a script to its end, and give what it returns.
 pub async fn run(
     session: &mut Option<Hatari>,
     text: &str,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<Value, String> {
     up(session).await?;
     let (held, fast) = {
@@ -117,7 +132,7 @@ pub async fn run(
                         None => Err(answered.err().unwrap_or(ErrorKind::UnexpectedEof.into())),
                     }
                 } => line.map_err(broken)?,
-                () = context.ct.cancelled() => return Err("cancelled".into()),
+                () = cancelled.cancelled() => return Err("cancelled".into()),
             };
             let call = match serde_json::from_str(&line).map_err(|why| why.to_string())? {
                 Said::Returned(value) => return Ok(value),
@@ -128,8 +143,8 @@ pub async fn run(
             answer = if calls > CALLS {
                 json!({"Err": format!("the script makes more than {CALLS} calls")})
             } else {
-                let done = call_on(session, call, &mut used, context).await;
-                if context.ct.is_cancelled() {
+                let done = call_on(session, call, &mut used, cancelled).await;
+                if cancelled.is_cancelled() {
                     return Err("cancelled".into());
                 }
                 json!(done)
@@ -141,7 +156,7 @@ pub async fn run(
     // Nobody is told that the script left a button down, or the machine at another speed, even
     // one that ended just before.
     let mut released = Ok(());
-    if context.ct.is_cancelled() && up(session).await.is_ok() {
+    if cancelled.is_cancelled() && up(session).await.is_ok() {
         let hatari = session.as_mut().unwrap();
         released = hatari.release(held).await;
         released = released.and(hatari.fast_forward(fast).await);
@@ -157,8 +172,7 @@ pub async fn run(
     }
     Err(match up(session).await {
         Err(gone) => format!("{why}\n{gone}"),
-        Ok(()) if session.as_ref().unwrap().frozen => format!("{why}\nThe machine is frozen."),
-        Ok(()) => format!("{why}\nThe machine is running."),
+        Ok(()) => why,
     })
 }
 
@@ -174,7 +188,7 @@ async fn call_on(
     session: &mut Option<Hatari>,
     call: Said,
     used: &mut Used,
-    context: &RequestContext<RoleServer>,
+    cancelled: &CancellationToken,
 ) -> Result<Value, String> {
     match call {
         Said::InsertFloppy(_) | Said::FastForward(_) => up(session).await?,
@@ -242,7 +256,7 @@ async fn call_on(
             }
             Said::Hardware => json!(hatari.hardware().await?),
             Said::RunUntil(condition, most) => {
-                json!(run_until(hatari, condition.as_deref(), most, context).await?)
+                json!(run_until(hatari, condition.as_deref(), most, cancelled).await?)
             }
             Said::ReadMemory(address, length) => {
                 hatari.holds(address, length, false)?;
@@ -263,30 +277,30 @@ async fn call_on(
                 json!(mouse_button(hatari, &button, &action).await?)
             }
             Said::InsertFloppy(file) => {
-                json!(insert_floppy(hatari, Path::new(&file), context).await?)
+                json!(insert_floppy(hatari, Path::new(&file), cancelled).await?)
             }
             Said::SaveState(file) => json!(hatari.save_state(Path::new(&file)).await?),
             Said::LoadState(file) => json!(hatari.load_state(Path::new(&file)).await?),
             Said::Capture(file) => json!(hatari.capture(Path::new(&file)).await.map(drop)?),
             Said::CaptureFrames(folder, frames) => {
-                json!(capture_frames(hatari, Path::new(&folder), frames, context).await?)
+                json!(capture_frames(hatari, Path::new(&folder), frames, cancelled).await?)
             }
             Said::CaptureSound(file, frames) => {
-                json!(capture_sound(hatari, Path::new(&file), frames, context).await?)
+                json!(capture_sound(hatari, Path::new(&file), frames, cancelled).await?)
             }
             Said::CaptureCode(file, address, length, frames) => {
                 let file = Path::new(&file);
-                json!(capture_code(hatari, file, address, length, frames, context).await?)
+                json!(capture_code(hatari, file, address, length, frames, cancelled).await?)
             }
             Said::LoadSymbols(file, offsets) => {
                 json!(hatari.load_symbols(Path::new(&file), offsets).await?)
             }
             Said::CaptureCalls(file, frames) => {
-                json!(capture_calls(hatari, Path::new(&file), frames, context).await?)
+                json!(capture_calls(hatari, Path::new(&file), frames, cancelled).await?)
             }
             Said::CaptureChanges(file, address, size, frames) => {
                 let file = Path::new(&file);
-                json!(capture_changes(hatari, file, address, size, frames, context).await?)
+                json!(capture_changes(hatari, file, address, size, frames, cancelled).await?)
             }
             Said::Returned(_) | Said::Failed(_) => unreachable!("they end the script"),
         };

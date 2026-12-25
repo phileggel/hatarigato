@@ -6,6 +6,7 @@ mod common;
 
 use std::env;
 use std::fs;
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -880,4 +881,71 @@ fn each_change_of_a_value_is_kept_with_the_instruction_that_wrote_it() {
         })
         .collect();
     assert_eq!(moved, named);
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_kept_script_gives_the_same_by_the_command_as_by_the_tool() {
+    let held = tempfile::tempdir().unwrap();
+    let (state, file) = (held.path().join("a.sav"), held.path().join("a.lua"));
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    server.call("run_until", json!({"frames": 200})).unwrap();
+    server.call("save_state", json!({"file": state})).unwrap();
+    let text = format!(
+        r#"load_state("{}")
+        local seen = {{}}
+        for i = 1, 20 do
+            assert(run_until("($4ba).l ! ($4ba).l", 50))
+            seen[i] = registers()
+            seen[i].ticks = string.unpack(">I4", read_memory(0x4ba, 4))
+        end
+        return seen"#,
+        state.display()
+    );
+    // The machine that the command starts is running.
+    fs::write(&file, format!("freeze() {text}")).unwrap();
+    server.call("resume", json!({})).unwrap();
+    let by_tool = server.call("script", json!({"file": file})).unwrap();
+    let ticks = |n: usize| by_tool["returned"][n]["ticks"].as_u64().unwrap();
+    assert!(ticks(19) > ticks(0));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hatarigato"));
+    command.args(["run", "--tos", &tos(), "--window", "false"]);
+    let done = command.arg(&file).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let by_command: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(by_command, by_tool["returned"]);
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS and a display"]
+fn an_interrupted_command_leaves_no_hatari_and_no_button_down() {
+    let _alone = alone();
+    let held = tempfile::tempdir().unwrap();
+    let (file, pressed) = (held.path().join("a.lua"), held.path().join("a.sav"));
+    // Nothing reads the mouse before the desktop is there.
+    let text = format!(
+        "freeze() run_until(400) resume() mouse_button('left', 'press')
+         freeze() save_state('{}') while true do end",
+        pressed.display()
+    );
+    fs::write(&file, text).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hatarigato"))
+        .args(["run", "--tos", &tos()])
+        .arg(&file)
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !pressed.exists() {
+        assert!(child.try_wait().unwrap().is_none(), "it ended");
+        assert!(begun.elapsed() < common::LIMIT, "no button is pressed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Hatari and the script. The button is one of Hatari's window, and goes with it.
+    let left = children(child.id());
+    assert_eq!(left.len(), 2);
+    // SAFETY: the child is not reaped yet, so its pid is still its own.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert!(left.into_iter().all(gone));
 }
