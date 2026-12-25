@@ -8,10 +8,12 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 1. **Pick.** The issue the owner named, or the top of Queued:
    `gh project item-list 11 --owner phileggel --format json`. Read the whole
    issue, its comments too: an answer of the owner there wins over the text above it. The
-   *Done when* of a feature or a bug changes only on the owner's word, kept in a comment with
-   what changed. A study that ends against an answer of the owner says so and asks, before
-   the work that depends on it starts. If the *Done when* of a feature or a bug is missing, or the issue reads two
-   ways, ask one question and stop. Move it to In progress, and cut its branch from a
+   agent comments under the owner's account: it opens such an answer with
+   `From the owner, <date>:`, and a comment without it is not the owner's word. The
+   *Done when* of a feature or a bug changes only on that word, kept in a comment with what
+   changed. A study that ends against an answer of the owner says so and asks, before the
+   work that depends on it starts. If the *Done when* of a feature or a bug is missing, or
+   the issue reads two ways, ask one question and stop. Move it to In progress, and cut its branch from a
    fresh `main`.
 2. **Prove the gap.** Write the check that will hold the change, and see it red.
 3. **Build** the least that turns it green.
