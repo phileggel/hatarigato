@@ -37,6 +37,9 @@ reason.
 Linux on x86-64, and [Hatari](https://www.hatari-emu.org/) 2.6.1 or later, on the `PATH`
 or named by `$HATARI`.
 
+The mouse tools need Hatari's window shown, on an X display. A Wayland desktop has one
+through XWayland.
+
 A ROM image is needed too: [EmuTOS](https://emutos.sourceforge.io/) is free.
 
 ## Install
