@@ -962,7 +962,8 @@ impl Hatarigato {
     ///
     /// The keys and the mouse reach the running machine at a moment that the clock of this
     /// computer sets: a script that uses them may not give the same result each time, even from
-    /// the same saved state.
+    /// the same saved state. Nor may one whose program uses the floppy drive, whose timing Hatari
+    /// varies.
     ///
     /// It has the `string`, `table` and `math` libraries, without `math.random`, and no `print`,
     /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too
