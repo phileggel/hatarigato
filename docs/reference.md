@@ -13,7 +13,7 @@ running one.
 
 | Tool | What it does |
 |---|---|
-| `start` | start an ST, a Mega ST, an STE, a Mega STE, a TT or a Falcon with a ROM image, a memory size, a floppy image and one of its programs, with its window or hidden |
+| `start` | start an ST, a Mega ST, an STE, a Mega STE, a TT or a Falcon with a ROM image, a memory size, a floppy image, [a folder as hard drive](#a-folder-as-hard-drive) and one of their programs, with its window or hidden |
 | `stop` | end the session |
 | `freeze`, `resume` | stop the machine between two instructions, and let it go on |
 | `fast_forward` | run some ten times faster than real time, or at the machine's own speed again |
@@ -70,6 +70,25 @@ computer sets. Given to a frozen machine, they are [the same each
 time](lua.md#to-get-the-same-result-again). The state is a file beside the script: without it, the script alone replays
 nothing.
 
+## A folder as hard drive
+
+`start` takes a folder, which the machine has as its drive C, with a floppy or without one. A
+folder that holds only folders named by a letter, from C on, is as many drives. The machine works
+on a copy, of 512 MiB at most: what it writes is lost when the session ends, and the folder that
+was given never changes. A folder that cannot be copied whole is refused before the machine
+starts, and so is one where two names are the same once cut to the 8 and 3 characters of the ST.
+A ROM older than TOS 1.04 is refused too: Hatari's folders do not work well with it.
+
+A state keeps a sum of the files of the drive, and not the files. `load_state` refuses a state when
+the files are no longer those that it was saved with: when the machine has written to the drive
+since, or, in another session, when the folder is not what it was. `save_state` is refused
+while the machine has a file open that it deleted or renamed since.
+
+One thing is not brought back: a program that was reading the list of a folder, between `Fsfirst`
+and `Fsnext`, finds the list at its end once the state is loaded. Hatari does not keep it.
+
+`import_state` takes no state with a hard drive.
+
 ## A state that Hatari saved by itself
 
 A state reached by hand, in a Hatari that this server did not start, is not lost. Start a session
@@ -99,7 +118,7 @@ error. When Hatari falls after the last call of the script, what it returned is 
 exit code is not 0. Interrupted, the command takes Hatari with it.
 
 The machine is set as `start` sets it, with the same defaults: `--tos`, which is needed,
-`--floppy`, `--program`, `--machine`, `--memory-kib` and `--window`. The name of the script
+`--floppy`, `--hard-drive`, `--program`, `--machine`, `--memory-kib` and `--window`. The name of the script
 comes after them, and what follows it is given to the script:
 [lua.md](lua.md#values-given-to-a-script) says how it reads it.
 

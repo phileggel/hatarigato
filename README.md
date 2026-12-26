@@ -20,7 +20,8 @@ The machine stays on between two questions, so it does not have to start again e
 - **Run it again**: keep a series of actions as a script, and run it with one command,
   without an agent.
 
-Floppy images are never changed. When something cannot be established, the answer is a
+A folder of your computer can be the hard drive of the machine: it works on a copy. Floppy images
+and that folder are never changed. When something cannot be established, the answer is a
 refusal with its reason, not a guess.
 
 ## Examples of requests

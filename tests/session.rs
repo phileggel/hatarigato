@@ -40,6 +40,7 @@ for word; do
     [ "$before" = --cmd-fifo ] && fifo=$word
     [ "$before" = --disk-a ] && echo "Inserted disk '$word' to drive A:."
     [ "$before" = --auto ] && echo "$word" > "$0.auto"
+    [ "$before" = --harddrive ] && echo "GEMDOS HDD emulation, C: <-> $word."
     before=$word
 done
 quit() {{ {on_quit}; }}
@@ -2926,12 +2927,11 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
             (r"A:\EMPTY.PRG", "not on the floppy"),
             (r"A:\GAMES", "not a .PRG, .APP, .TOS or .TTP"),
             (r"A:\GAMES\FILE1.DAT", "not a .PRG, .APP, .TOS or .TTP"),
-            (r"C:\PROG.PRG", "not a path of the floppy"),
-            ("PROG.PRG", "not a path of the floppy"),
-            (r"A:\\PROG.PRG", "not a path of the floppy"),
-            (r"A:\LONGNAMES.PRG", "not a path of the floppy"),
-            (r"A:\PRÖG.PRG", "not a path of the floppy"),
-            ("", "not a path of the floppy"),
+            ("PROG.PRG", "not a path of a drive"),
+            (r"A:\\PROG.PRG", "not a path of a drive"),
+            (r"A:\LONGNAMES.PRG", "not a path of a drive"),
+            (r"A:\PRÖG.PRG", "not a path of a drive"),
+            ("", "not a path of a drive"),
             (
                 r"A:\PR@G.PRG",
                 "the desktop starts no name that holds @, { or }",
@@ -2973,6 +2973,8 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     assert!(most < 100_000, "it took {most} KiB");
     let refused = start(None, r"A:\PROG.PRG").unwrap_err();
     assert_eq!(refused, "program: there is no floppy to start it from");
+    let refused = start(Some("disk.st"), r"C:\PROG.PRG").unwrap_err();
+    assert_eq!(refused, "program: there is no hard drive to start it from");
 
     // The version of the ROM is in its header.
     fs::write(hatari.path("tos.img"), [0x60, 0x2e, 1, 2, 0, 0]).unwrap();
@@ -3061,7 +3063,11 @@ fn the_command_starts_the_machine_it_is_asked_for() {
     let asked = "echo \"$@\" > \"$0.asked\"";
     let hatari = False::with(SOUND, asked, "exit 0");
     let disk = hatari.path("disk.st");
+    let drive = hatari.path("a drive");
+    fs::create_dir(&drive).unwrap();
     let settings = [
+        "--hard-drive",
+        &drive,
         "--machine",
         "megaste",
         "--memory-kib",
@@ -3073,7 +3079,12 @@ fn the_command_starts_the_machine_it_is_asked_for() {
     assert!(done.status.success(), "{done:?}");
     assert_eq!(done.stdout, b"null\n");
     let asked = fs::read_to_string(hatari.path("hatari.asked")).unwrap();
-    for sign in ["--machine megaste ", "--memsize 2048 ", "/disk.st"] {
+    for sign in [
+        "--machine megaste ",
+        "--memsize 2048 ",
+        "/disk.st",
+        "--harddrive ",
+    ] {
         assert!(asked.contains(sign), "{sign}: {asked}");
     }
     let done = command(&hatari, "", &[]).output().unwrap();
@@ -3083,6 +3094,7 @@ fn the_command_starts_the_machine_it_is_asked_for() {
         assert!(asked.contains(sign), "{sign}: {asked}");
     }
     assert!(!asked.contains("--disk-a"), "{asked}");
+    assert!(!asked.contains("--harddrive"), "{asked}");
 }
 
 #[test]
@@ -3462,4 +3474,78 @@ fn a_hatari_that_fell_is_told_when_the_answer_is_not_written() {
         "{told}"
     );
     assert!(told.contains("the answer was not written: "), "{told}");
+}
+
+#[test]
+fn a_hard_drive_that_cannot_be_copied_whole_is_refused() {
+    let hatari = False::new("Hatari v2.6.1", "exit 0");
+    let mut server = hatari.server();
+    let path = |name: &str| std::path::PathBuf::from(hatari.path(name));
+    let folder = path("drive");
+    fs::create_dir_all(folder.join("GAMES")).unwrap();
+    fs::write(folder.join("prog.prg"), "a program").unwrap();
+    fs::write(folder.join("GAMES/PLAY.TOS"), "a program").unwrap();
+    fs::write(folder.join("EMPTY.PRG"), "").unwrap();
+    let mut start = |drive: &std::path::Path, program: Option<&str>| {
+        let mut request = hatari.request();
+        request["hard_drive"] = json!(drive);
+        if let Some(program) = program {
+            request["program"] = json!(program);
+        }
+        let started = server.call("start", request);
+        if started.is_ok() {
+            server.call("stop", json!({})).unwrap();
+        }
+        let told = fs::read_to_string(hatari.path("hatari.auto")).unwrap_or_default();
+        let _ = fs::remove_file(hatari.path("hatari.auto"));
+        started.map(|_| told)
+    };
+    assert_eq!(start(&folder, None).unwrap(), "");
+    for (asked, told) in [
+        (r"c:\PROG.PRG", "C:\\PROG.PRG\n"),
+        (r"C:\GAMES\PLAY.TOS", "C:\\GAMES\\PLAY.TOS\n"),
+    ] {
+        assert_eq!(start(&folder, Some(asked)).unwrap(), told);
+    }
+    for asked in [r"C:\NONE.PRG", r"D:\PROG.PRG", r"C:\EMPTY.PRG"] {
+        let refused = start(&folder, Some(asked)).unwrap_err();
+        let told = format!("program: {asked}: not on the hard drive");
+        assert_eq!(refused, told);
+    }
+    let refused = start(&folder, Some(r"A:\PROG.PRG")).unwrap_err();
+    assert_eq!(refused, "program: there is no floppy to start it from");
+
+    // Folders named by a letter, and nothing else: as many drives.
+    let drives = path("drives");
+    fs::create_dir_all(drives.join("C")).unwrap();
+    fs::create_dir(drives.join("D")).unwrap();
+    fs::write(drives.join("D/PROG.PRG"), "a program").unwrap();
+    start(&drives, Some(r"D:\PROG.PRG")).unwrap();
+    start(&drives, Some(r"C:\PROG.PRG")).unwrap_err();
+
+    let refused = start(&path("none"), None).unwrap_err();
+    assert!(refused.contains("No such file"), "{refused}");
+    let refused = start(&path("tos.img"), None).unwrap_err();
+    assert!(refused.contains("not a folder"), "{refused}");
+    std::os::unix::fs::symlink(&folder, folder.join("ROUND")).unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    assert!(refused.contains("a link to a folder"), "{refused}");
+    fs::remove_file(folder.join("ROUND")).unwrap();
+    std::os::unix::fs::symlink("nowhere", folder.join("LOST")).unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    assert!(refused.contains("LOST"), "{refused}");
+    fs::remove_file(folder.join("LOST")).unwrap();
+    fs::write(folder.join("PROG.PRG"), "another").unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    assert!(refused.contains("have the same name"), "{refused}");
+    fs::remove_file(folder.join("PROG.PRG")).unwrap();
+    fs::write(hatari.path("tos.img"), [0x60, 0x2e, 1, 2, 0, 0]).unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    let why = "hard_drive: a folder works as one from TOS 1.04 on, and this ROM is 1.02";
+    assert_eq!(refused, why);
+    fs::write(hatari.path("tos.img"), "a rom").unwrap();
+    let vast = fs::File::create(folder.join("VAST")).unwrap();
+    vast.set_len((512 << 20) + 1).unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    assert!(refused.contains("more than 512 MiB"), "{refused}");
 }

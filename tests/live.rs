@@ -1233,3 +1233,135 @@ fn an_interrupted_command_leaves_no_hatari_and_no_button_down() {
     assert_eq!(child.wait().unwrap().code(), Some(1));
     assert!(left.into_iter().all(gone));
 }
+
+/// Every file of a folder, with its bytes and its date.
+fn files(folder: &std::path::Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap().flatten() {
+        let path = entry.path();
+        let date = entry.metadata().unwrap().modified().unwrap();
+        if path.is_dir() {
+            found.extend(files(&path));
+            found.push((path, Vec::new(), date));
+        } else {
+            found.push((path.clone(), fs::read(&path).unwrap(), date));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_folder_is_a_hard_drive_and_never_changes() {
+    let held = tempfile::tempdir().unwrap();
+    let path = |name: &str| held.path().join(name);
+    let folder = path("a drive");
+    fs::create_dir_all(folder.join("GAMES")).unwrap();
+    fs::write(folder.join("PROG.PRG"), common::floppy::program(0x1111)).unwrap();
+    let play = common::floppy::program(0x4444);
+    fs::write(folder.join("GAMES/PLAY.TOS"), play).unwrap();
+    // It makes C:\NEW.TXT, writes four bytes to it, says $2222, waits for ($60002), closes the
+    // file and says $3333.
+    let mut code = vec![
+        0x42, 0x67, 0x48, 0x7a, 0, 0x3e, 0x3f, 0x3c, 0, 0x3c, 0x4e, 0x41, 0x3e, 0, 0x48, 0x7a, 0,
+        0x32, 0x2f, 0x3c, 0, 0, 0, 4, 0x3f, 7, 0x3f, 0x3c, 0, 0x40, 0x4e, 0x41, 0x33, 0xfc, 0x22,
+        0x22, 0, 6, 0, 0, 0x4a, 0x79, 0, 6, 0, 2, 0x67, 0xf8, 0x3f, 7, 0x3f, 0x3c, 0, 0x3e, 0x4e,
+        0x41, 0x33, 0xfc, 0x33, 0x33, 0, 6, 0, 0, 0x60, 0xfe,
+    ];
+    code.extend(b"C:\\NEW.TXT\0");
+    fs::write(folder.join("NEW.PRG"), common::floppy::headed(&code)).unwrap();
+    let before = files(&folder);
+    let floppy = blank_floppy(&held);
+    let start = |program: &str, floppy: Option<&str>| {
+        let mut request = json!({
+            "tos": tos(), "hard_drive": folder, "program": program, "window": false
+        });
+        if let Some(floppy) = floppy {
+            request["floppy"] = json!(floppy);
+        }
+        let mut server = started(request);
+        server.call("freeze", json!({})).unwrap();
+        server
+    };
+    let says = |server: &mut Server, word: &str| {
+        let runs = json!({"condition": format!("($60000).w = ${word}"), "frames": 2000});
+        assert_eq!(
+            server.call("run_until", runs).unwrap()["met"],
+            true,
+            "{word}"
+        );
+    };
+
+    let mut server = start(r"C:\PROG.PRG", None);
+    says(&mut server, "1111");
+    let kept = json!({"file": path("kept")});
+    server.call("save_state", kept.clone()).unwrap();
+    let there = server.call("registers", json!({})).unwrap();
+    server.call("stop", json!({})).unwrap();
+    says(&mut start(r"C:\GAMES\PLAY.TOS", Some(&floppy)), "4444");
+
+    let mut server = start(r"C:\NEW.PRG", Some(&floppy));
+    says(&mut server, "2222");
+    // The file that it has open keeps its bytes, and is still written to and closed.
+    let open = json!({"file": path("open")});
+    server.call("save_state", open.clone()).unwrap();
+    server.call("load_state", open.clone()).unwrap();
+    server.call("load_state", open).unwrap();
+    let goes_on = json!({"address": "0x60002", "bytes": "0001"});
+    server.call("write_memory", goes_on).unwrap();
+    says(&mut server, "3333");
+    // The state of the other session is of the files as they were.
+    let refused = server.call("load_state", kept.clone()).unwrap_err();
+    assert!(
+        refused.contains("no longer those it was saved with"),
+        "{refused}"
+    );
+    let written = json!({"file": path("written")});
+    server.call("save_state", written.clone()).unwrap();
+    server.call("load_state", written.clone()).unwrap();
+    server.call("stop", json!({})).unwrap();
+    assert_eq!(files(&folder), before);
+
+    // Another session, whose copy is elsewhere: the machine still finds its drive.
+    let mut server = started(json!({"tos": tos(), "hard_drive": folder, "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    let refused = server.call("load_state", written).unwrap_err();
+    assert!(
+        refused.contains("no longer those it was saved with"),
+        "{refused}"
+    );
+    server.call("load_state", kept.clone()).unwrap();
+    assert_eq!(server.call("registers", json!({})).unwrap(), there);
+    // Fopen of the program that runs, in place of its loop: a handle, and no error.
+    let opens = r#"local at = registers().pc
+        write_memory(0x60100, "C:\\PROG.PRG\0")
+        write_memory(at, "\x42\x67\x48\x79\x00\x06\x01\x00\x3f\x3c\x00\x3d\x4e\x41\x60\xfe")
+        assert(run_until("pc = $" .. string.format("%x", at + 14), 100))
+        return registers().d0"#;
+    let done = server.call("script", json!({"script": opens})).unwrap();
+    let handle = done["returned"].as_u64().unwrap();
+    assert!((1..0x8000).contains(&handle), "{handle:x}");
+    // It is open to read: kept, unless its name is gone, by Fdelete.
+    let reads = json!({"file": path("reads")});
+    server.call("save_state", reads.clone()).unwrap();
+    server.call("load_state", reads).unwrap();
+    let deletes = r#"local at = registers().pc
+        write_memory(at, "\x48\x79\x00\x06\x01\x00\x3f\x3c\x00\x41\x4e\x41\x60\xfe")
+        assert(run_until("pc = $" .. string.format("%x", at + 12), 100))
+        return registers().d0"#;
+    let done = server.call("script", json!({"script": deletes})).unwrap();
+    assert_eq!(done["returned"], 0);
+    let refused = server
+        .call("save_state", json!({"file": path("gone")}))
+        .unwrap_err();
+    assert!(refused.contains("deleted or renamed"), "{refused}");
+    server.call("stop", json!({})).unwrap();
+
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    let refused = server.call("load_state", kept).unwrap_err();
+    assert!(refused.contains("this one has none"), "{refused}");
+    server.call("stop", json!({})).unwrap();
+    assert_eq!(files(&folder), before);
+}

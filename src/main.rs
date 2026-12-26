@@ -1,3 +1,4 @@
+mod drive;
 mod floppy;
 mod hatari;
 mod mouse;
@@ -45,8 +46,14 @@ struct StartRequest {
     /// Path of a floppy image for drive A. The machine works on a copy: the file is never
     /// changed.
     floppy: Option<PathBuf>,
-    /// Path of a program on that floppy, such as `A:\FOLDER\NAME.PRG`: the desktop runs it once
-    /// the machine has started, with no key and no click. One that is not there is refused.
+    /// Path of a folder that the machine has as its hard drive, C. The machine works on a copy: the
+    /// folder is never changed. With a floppy too, the machine starts from the floppy. One that
+    /// holds only folders named by a letter from C on is as many drives. At most 512 MiB, and
+    /// a ROM of TOS 1.04 or later. Two files whose names are one in 8 and 3 characters are refused.
+    hard_drive: Option<PathBuf>,
+    /// Path of a program on that floppy or that hard drive, such as `A:\FOLDER\NAME.PRG` or
+    /// `C:\NAME.PRG`: the desktop runs it once the machine has started, with no key and no click.
+    /// One that is not there is refused.
     program: Option<String>,
     /// The machine to emulate. Default: st.
     #[serde(default)]
@@ -559,6 +566,7 @@ async fn started(request: StartRequest) -> Result<Hatari, String> {
     let settings = Settings {
         tos: request.tos,
         floppy: request.floppy,
+        hard_drive: request.hard_drive,
         program: request.program,
         machine: request.machine,
         memory_kib: request.memory_kib,
@@ -1255,7 +1263,9 @@ impl Hatarigato {
 
     /// Save the whole state of the frozen machine, its floppy included, to a new file. One
     /// that is already there is refused. The machine is then one instruction further, which is
-    /// where `load_state` brings it back.
+    /// where `load_state` brings it back. Of a hard drive, it keeps a sum of the files and not the
+    /// files; it is refused while the machine has one of them open that it deleted or
+    /// renamed since.
     #[tool]
     async fn save_state(
         &self,
@@ -1276,6 +1286,11 @@ impl Hatarigato {
     /// an earlier one. The machine, its memory size, its ROM image and Hatari's version must be
     /// the same, and the ROM image still where it was. It stays frozen. What it does next is the same after each load, except while
     /// it uses the floppy drive, whose timing Hatari varies.
+    ///
+    /// With a hard drive, the names and the bytes of its files must be those of when it was saved:
+    /// a state from before the machine wrote to it is refused. A program that was reading the list
+    /// of a folder finds its end there once a state is loaded: Hatari keeps no such list in a
+    /// state. A new session, started with the same folder, has the files as they are there.
     #[tool]
     async fn load_state(
         &self,
@@ -1298,9 +1313,10 @@ impl Hatarigato {
     /// `load_state` takes.
     ///
     /// The answer says what was checked against the session, which settings the state changed, and
-    /// what cannot be known. A file that is no state of this version of Hatari is refused, and so is
-    /// one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge or an
-    /// extended VDI resolution: the session is then as it was. Its floppies are the copies that it holds: the image files are not changed.
+    /// what cannot be known. A file that is no state of this version of Hatari is refused, and so
+    /// is one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge
+    /// or an extended VDI resolution: the session is then as it was. Its floppies are the copies
+    /// that it holds: the image files are not changed.
     #[tool]
     async fn import_state(
         &self,
