@@ -6,7 +6,9 @@ mod common;
 
 use std::env;
 use std::fs;
-use std::process::Command;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -400,6 +402,176 @@ fn a_refused_save_or_load_costs_nothing() {
     std::fs::copy(path("b.img"), path("a.img")).unwrap();
     server.call("load_state", file).unwrap();
     server.call("registers", json!({})).unwrap();
+}
+
+/// A state that a Hatari of its own saves, as a user has it do, two seconds after its start.
+fn saved_by_hatari(folder: &std::path::Path, name: &str, options: &[&str]) -> PathBuf {
+    let (fifo, state) = (folder.join(format!("{name}.fifo")), folder.join(name));
+    let mut hatari = Command::new("hatari")
+        .args(["--tos", &tos(), "--sound", "off", "--confirm-quit", "off"])
+        .args(options)
+        .arg("--cmd-fifo")
+        .arg(&fifo)
+        .current_dir(folder)
+        .envs([
+            ("HOME", folder.to_str().unwrap()),
+            ("SDL_VIDEODRIVER", "dummy"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    fs::write(&fifo, "hatari-debug b pc < $80000001 :once\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let orders = format!("w $70000 $12 $34\nstatesave {name}\nquit\n");
+    hatari
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(orders.as_bytes())
+        .unwrap();
+    assert!(hatari.wait().unwrap().success());
+    state
+}
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_state_that_hatari_saved_by_itself_is_taken_and_kept() {
+    let held = tempfile::tempdir().unwrap();
+    let path = |name: &str| held.path().join(name);
+    // Hatari writes back only a floppy whose first sector says how it is made.
+    let floppy = blank_floppy(&held);
+    let mut blank = fs::read(&floppy).unwrap();
+    blank[11..30].copy_from_slice(&[
+        0, 2, 2, 1, 0, 2, 112, 0, 0xa0, 5, 0xf9, 5, 0, 9, 0, 2, 0, 0, 0,
+    ]);
+    fs::write(&floppy, &blank).unwrap();
+    let st = ["--machine", "st", "--memsize", "1024"];
+    let by_hand = saved_by_hatari(
+        held.path(),
+        "hand",
+        &[&st[..], &["--disk-a", &floppy, "--blitter", "on"]].concat(),
+    );
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    server
+        .call(
+            "write_memory",
+            json!({"address": "0x70000", "bytes": "aaaa"}),
+        )
+        .unwrap();
+
+    // What is refused leaves the session as it was.
+    let sound = fs::read(&by_hand).unwrap();
+    fs::write(path("short"), &sound[..sound.len() / 2]).unwrap();
+    fs::write(path("text"), "a text").unwrap();
+    // A disk named by mistake is not read whole, nor what a small file unpacks to.
+    let vast = fs::File::create(path("disk")).unwrap();
+    vast.set_len(1 << 30).unwrap();
+    let mut zeros = Command::new("gzip");
+    zeros.stdin(fs::File::open(path("disk")).unwrap());
+    zeros.stdout(fs::File::create(path("zeros")).unwrap());
+    assert!(zeros.status().unwrap().success());
+    server
+        .call("save_state", json!({"file": path("ours")}))
+        .unwrap();
+    let before = server.call("registers", json!({})).unwrap();
+    fs::create_dir(path("folder")).unwrap();
+    let folder = path("folder");
+    // Each takes some seconds: all at once.
+    let others: [(&str, Vec<&str>, &str); 4] = [
+        (
+            "mega",
+            vec!["--machine", "megast", "--memsize", "1024"],
+            "it is of another machine: megast",
+        ),
+        (
+            "large",
+            vec!["--machine", "st", "--memsize", "2048"],
+            "it is of a memory of 2048 KiB",
+        ),
+        (
+            "drive",
+            [&st[..], &["--harddrive", folder.to_str().unwrap()]].concat(),
+            "a folder as a hard drive",
+        ),
+        (
+            "vdi",
+            [&st[..], &["--vdi", "on"]].concat(),
+            "its extended VDI resolution is 1",
+        ),
+    ];
+    std::thread::scope(|all| {
+        for (name, options, _) in &others {
+            all.spawn(|| saved_by_hatari(held.path(), name, options));
+        }
+    });
+    let others = others.map(|(name, _, why)| (path(name), why));
+    for (file, why) in [
+        (path("short"), "is damaged"),
+        (path("text"), "it is no state of Hatari"),
+        (path("disk"), "it is no state of Hatari"),
+        (path("zeros"), "it is too large"),
+        (path("ours"), "`load_state` is what takes it"),
+        (path("none"), "No such file"),
+    ]
+    .into_iter()
+    .chain(others)
+    {
+        let refused = server
+            .call("import_state", json!({ "file": file }))
+            .unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(server.call("registers", json!({})).unwrap(), before);
+    }
+    let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+    let most = status.lines().find(|line| line.starts_with("VmHWM"));
+    let most = most.unwrap().split_whitespace().nth(1).unwrap();
+    assert!(most.parse::<u64>().unwrap() < 300_000, "it took {most} KiB");
+    let read = |server: &mut Server| {
+        let word = json!({"address": "0x70000", "length": 2});
+        server.call("read_memory", word).unwrap()["bytes"].clone()
+    };
+    assert_eq!(read(&mut server), "aaaa");
+    let refused = server
+        .call("load_state", json!({"file": by_hand}))
+        .unwrap_err();
+    assert!(refused.contains("`import_state` takes one"), "{refused}");
+
+    let done = server
+        .call("import_state", json!({"file": by_hand}))
+        .unwrap();
+    assert_eq!(done["state"], "frozen");
+    assert_eq!(done["rom_bytes_changed"], 0);
+    let settings = done["settings"].as_array().unwrap();
+    let blitter = json!({"name": "blitter", "value": 1, "was": 0});
+    assert!(settings.contains(&blitter), "{settings:?}");
+    assert_eq!(read(&mut server), "1234");
+
+    // The machine writes on its floppy, and the user's file is not changed: a sector from $70000,
+    // with XBIOS Flopwr, from a routine that the timer's vector starts.
+    let writes = r#"write_memory(0x71000, "\x08\xb8\x00\x05\xfa\x11\x46\xfc\x23\x00"
+            .. "\x3f\x3c\x00\x01\x42\x67\x42\x67\x3f\x3c\x00\x01"
+            .. "\x42\x67\x42\xa7\x48\x79\x00\x07\x00\x00\x3f\x3c\x00\x09\x4e\x4e\x60\xfe")
+        local vector = read_memory(0x114, 4)
+        write_memory(0x114, "\x00\x07\x10\x00")
+        assert(run_until("pc = $71000", 50))
+        write_memory(0x114, vector)
+        assert(run_until("pc = $71026", 1000))
+        return registers().d0"#;
+    let done = server.call("script", json!({"script": writes})).unwrap();
+    assert_eq!(done["returned"], 0);
+    let kept = json!({"file": path("kept")});
+    server.call("save_state", kept.clone()).unwrap();
+    server.call("stop", json!({})).unwrap();
+    assert!(fs::read(&floppy).unwrap() == blank);
+
+    let mut server = started(json!({"tos": tos(), "window": false}));
+    server.call("freeze", json!({})).unwrap();
+    server.call("load_state", kept).unwrap();
+    assert_eq!(read(&mut server), "1234");
 }
 
 #[test]

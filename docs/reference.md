@@ -49,6 +49,7 @@ running one.
 | Tool | What it does |
 |---|---|
 | `save_state`, `load_state` | keep the whole machine in a file, floppy included, and go back to it, in a later session too |
+| `import_state` | go on from a state that Hatari saved by itself, outside this server: [what is checked](#a-state-that-hatari-saved-by-itself) |
 | `capture` | keep the screen as an exact PNG, rebuilt from the video memory (low resolution, ST and Mega ST) |
 
 An answer is a fact, in a fixed form: what was read or done, and the same bytes for the
@@ -68,6 +69,22 @@ gives a key or the mouse to a running machine, which has it at a moment that the
 computer sets. Given to a frozen machine, they are [the same each
 time](lua.md#to-get-the-same-result-again). The state is a file beside the script: without it, the script alone replays
 nothing.
+
+## A state that Hatari saved by itself
+
+A state reached by hand, in a Hatari that this server did not start, is not lost. Start a session
+with the same machine, memory size and ROM image, freeze it, and give the file to `import_state`.
+Then `save_state` makes of it a state like any other.
+
+What is checked: the version of Hatari, the machine, the memory size, the processor, the ROM and
+the checksum of the file. A state with a hard drive or a cartridge is refused, since their content
+is not in it, and so is one with an extended VDI resolution, whose screen this server cannot read.
+
+What is not established: how the machine came there, whether a key or a button was down, whether
+its floppies were write-protected, and the options of Hatari that a state does not hold. The settings that it does hold, such as the monitor
+or the blitter, are now those of the machine, and the answer lists those that the session had
+otherwise. A result found from such a state holds for that state, and not for a machine that was
+started here.
 
 ## Keep a script and run it
 

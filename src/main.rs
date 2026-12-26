@@ -4,6 +4,7 @@ mod mouse;
 mod run;
 mod screen;
 mod script;
+mod state;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -248,6 +249,21 @@ struct CaptureRequest {
 #[derive(Serialize, JsonSchema)]
 struct Kept {
     file: PathBuf,
+    state: State,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Imported {
+    file: PathBuf,
+    /// What was found in the file to be as in the session.
+    checked: Vec<&'static str>,
+    /// How many bytes of the ROM in the file are not those of the ROM image: Hatari changes some
+    /// as it reads an image.
+    rom_bytes_changed: usize,
+    /// The settings of Hatari that the state has now set and that the session had otherwise.
+    settings: Vec<state::Setting>,
+    /// What the file does not say.
+    unchecked: Vec<&'static str>,
     state: State,
 }
 
@@ -619,6 +635,19 @@ async fn insert_floppy(
         () = cancelled.cancelled() => return Err("cancelled".into()),
     };
     hatari.insert_floppy(&tried).await
+}
+
+async fn import_state(
+    hatari: &mut Hatari,
+    file: &Path,
+    cancelled: &CancellationToken,
+) -> Result<state::Taken, String> {
+    let own = hatari.own_state().await?;
+    let tried = tokio::select! {
+        tried = hatari.tried_state(file, &own) => tried?,
+        () = cancelled.cancelled() => return Err("cancelled".into()),
+    };
+    hatari.import(tried).await
 }
 
 async fn capture_frames(
@@ -1259,6 +1288,47 @@ impl Hatarigato {
         over(&mut session, done)?;
         Ok(Json(Kept {
             file: request.file,
+            state: State::Frozen,
+        }))
+    }
+
+    /// Bring the frozen machine to a state that Hatari saved by itself, outside this server, as from
+    /// its own menu. Start the session first with the machine, the memory size and the ROM image
+    /// that the state was saved with. Then `save_state` keeps it as a state like any other, which
+    /// `load_state` takes.
+    ///
+    /// The answer says what was checked against the session, which settings the state changed, and
+    /// what cannot be known. A file that is no state of this version of Hatari is refused, and so is
+    /// one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge or an
+    /// extended VDI resolution: the session is then as it was. Its floppies are the copies that it holds: the image files are not changed.
+    #[tool]
+    async fn import_state(
+        &self,
+        Parameters(request): Parameters<StateRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Imported>, String> {
+        let mut session = self.session.lock().await;
+        expect(&mut session, true).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = import_state(hatari, &request.file, &context.ct).await;
+        let taken = over(&mut session, done)?;
+        Ok(Json(Imported {
+            file: request.file,
+            checked: vec![
+                "version of Hatari",
+                "machine",
+                "memory size",
+                "ROM image",
+                "checksum of the file",
+            ],
+            rom_bytes_changed: taken.patched,
+            settings: taken.settings,
+            unchecked: vec![
+                "what was done to the machine before it was saved",
+                "whether a key or a button of the mouse was down",
+                "whether its floppies could be written, which they now can",
+                "the options of Hatari that a state does not hold",
+            ],
             state: State::Frozen,
         }))
     }

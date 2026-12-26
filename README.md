@@ -14,7 +14,9 @@ The machine stays on between two questions, so it does not have to start again e
 - **Look inside**: freeze the machine, then read or change its memory and its processor.
 - **Follow a program**: see which code runs, what changes a value, which sounds are played
   and which pictures are shown.
-- **Save and go back**: keep the whole machine in a file, and return to it later.
+- **Save and go back**: keep the whole machine in a file, and return to it later. A state that
+  Hatari saved by itself can be used too, but how its machine came there
+  [is not known](docs/reference.md#a-state-that-hatari-saved-by-itself).
 - **Run it again**: keep a series of actions as a script, and run it with one command,
   without an agent.
 
