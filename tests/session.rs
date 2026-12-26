@@ -2882,7 +2882,33 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     let mut burst = common::floppy::packed(&disk)[..10].to_vec();
     burst.extend([0xff, 0xfc]);
     burst.extend([0xe5, 0, 0xff, 0xff].repeat(0x3fff));
+    let stx = common::floppy::tracks(&disk);
+    // The third track is the first that says where its sectors are, and the third of them has
+    // the end of the folder.
+    let place = 16 + 2 * (16 + 9 * 512) + 16;
+    let sector = |n: usize| place + n * 16;
+    let changed = |at: usize, byte: u8| {
+        let mut held = stx.clone();
+        held[at] = byte;
+        held
+    };
+    // Two sectors of one number, that do not hold the same.
+    let twice = changed(sector(8) + 10, 3);
+    // The same, where the machine asks for neither.
+    let other = changed(sector(8) + 10, 8);
     let images = [
+        ("disk.stx", stx.clone()),
+        ("other.stx", other),
+        ("twice.stx", twice),
+        ("wrong.stx", changed(sector(2) + 14, 0x08)),
+        ("absent.stx", changed(sector(2) + 14, 0x10)),
+        ("fuzzy.stx", changed(sector(2) + 14, 0x80)),
+        ("elsewhere.stx", changed(sector(2) + 8, 7)),
+        ("long.stx", changed(sector(2) + 11, 3)),
+        ("outside.stx", changed(sector(2) + 2, 0xff)),
+        ("version.stx", changed(4, 4)),
+        ("endless.stx", changed(16, 0)),
+        ("cut.stx", stx[..stx.len() - 1].to_vec()),
         ("lost.st", lost),
         ("said.st", said),
         ("vast.st", vast),
@@ -2912,7 +2938,7 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
         let _ = fs::remove_file(hatari.path("hatari.auto"));
         started.map(|_| told)
     };
-    for floppy in ["disk.st", "disk.msa"] {
+    for floppy in ["disk.st", "disk.msa", "disk.stx"] {
         for (asked, told) in [
             (r"A:\PROG.PRG", "A:\\PROG.PRG\n"),
             (r"a:\games\play.tos", "A:\\GAMES\\PLAY.TOS\n"),
@@ -2951,6 +2977,7 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
         }
     }
     start(Some("said.st"), r"A:\GAMES\PLAY.TOS").unwrap();
+    start(Some("other.stx"), r"A:\GAMES\PLAY.TOS").unwrap();
     // A folder that is not read whole does not say what is not in it.
     for floppy in [
         "round.st",
@@ -2960,6 +2987,16 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
         "blank.st",
         "cut.msa",
         "none.st",
+        "twice.stx",
+        "wrong.stx",
+        "absent.stx",
+        "fuzzy.stx",
+        "elsewhere.stx",
+        "long.stx",
+        "outside.stx",
+        "version.stx",
+        "endless.stx",
+        "cut.stx",
     ] {
         let refused = start(Some(floppy), r"A:\GAMES\NONE.TOS").unwrap_err();
         assert!(refused.contains("cannot be read"), "{floppy}: {refused}");

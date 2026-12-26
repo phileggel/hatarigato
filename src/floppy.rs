@@ -1,5 +1,7 @@
 //! The files of a floppy image, for as far as the start of one of its programs needs them.
 
+use std::collections::BTreeMap;
+
 const SECTOR: usize = 512;
 /// One entry of a folder.
 const ENTRY: usize = 32;
@@ -66,18 +68,23 @@ fn names(path: &str) -> Option<Vec<[u8; 11]>> {
 /// Whether a file is there and holds something. None when the image cannot be read.
 fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
     let unpacked;
+    let mut unread = Vec::new();
     let image = if image.starts_with(&[0x0e, 0x0f]) {
         unpacked = unpack(image)?;
+        &unpacked
+    } else if image.starts_with(b"RSY\0") {
+        (unpacked, unread) = gather(image)?;
         &unpacked
     } else {
         image
     };
-    // The boot sector says where all is.
-    let word = |at: usize| {
-        Some(usize::from(u16::from_le_bytes(
-            sub(image, at, 2)?.try_into().ok()?,
-        )))
+    let sub = |image, at: usize, length: usize| {
+        let sectors = at / SECTOR..at.checked_add(length)?.div_ceil(SECTOR);
+        let whole = !unread.iter().any(|sector| sectors.contains(sector));
+        whole.then(|| sub(image, at, length))?
     };
+    // The boot sector says where all is.
+    let word = |at: usize| Some(usize::from(little(sub(image, at, 2)?, 0)?));
     let cluster = usize::from(*image.get(13)?);
     let (reserved, entries, fat) = (word(14)?, word(17)?, word(22)?);
     if word(11)? != SECTOR || cluster == 0 || reserved == 0 || entries == 0 || fat == 0 {
@@ -168,6 +175,78 @@ fn unpack(image: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(unpacked)
+}
+
+/// The sectors of an .STX image, which keeps each track as it was on the disk, and the numbers of
+/// those that a machine would not read, or not read twice alike.
+fn gather(image: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
+    if little(image, 4)? != 3 {
+        return None;
+    }
+    let mut found: BTreeMap<(u8, u8, usize), Option<&[u8]>> = BTreeMap::new();
+    let mut at = 16;
+    for _ in 0..*image.get(10)? {
+        let track = sub(image, at, long(image, at)?)?;
+        at += track.len();
+        let mask = long(track, 4)?;
+        let sectors = usize::from(little(track, 8)?);
+        let told = little(track, 10)? & 1 != 0;
+        let number = *track.get(14)?;
+        for n in 0..sectors {
+            // The sectors of a plain track are in order, and nothing is said of them.
+            let (name, held) = if told {
+                let about = sub(track, 16 + n * 16, 16)?;
+                // The machine looks for the track that it is on.
+                if about[8] != number & 0x7f {
+                    continue;
+                }
+                let start = 16_usize
+                    .checked_add(sectors * 16)?
+                    .checked_add(mask)?
+                    .checked_add(long(about, 0)?)?;
+                // Not found, a wrong sum, or bits that change from one reading to the next.
+                let sound = about[11] == 2 && about[14] & 0x98 == 0;
+                let held = sound.then(|| sub(track, start, SECTOR)).flatten();
+                (usize::from(about[10]), held)
+            } else {
+                (n + 1, Some(sub(track, 16 + n * SECTOR, SECTOR)?))
+            };
+            found
+                .entry((number & 0x7f, number >> 7, name))
+                // Of two with one number, the machine reads whichever comes first.
+                .and_modify(|first| *first = first.filter(|first| Some(*first) == held))
+                .or_insert(held);
+        }
+    }
+    let boot = (*found.get(&(0, 0, 1))?)?;
+    let (sectors, sides) = (little(boot, 24)?, little(boot, 26)?);
+    if !(1..=36).contains(&sectors) || !(1..=2).contains(&sides) {
+        return None;
+    }
+    let last = found.keys().next_back()?.0;
+    let (mut disk, mut unread) = (Vec::new(), Vec::new());
+    for track in 0..=last {
+        for side in 0..sides as u8 {
+            for sector in 1..=usize::from(sectors) {
+                if let Some(Some(held)) = found.get(&(track, side, sector)) {
+                    disk.extend(*held);
+                } else {
+                    unread.push(disk.len() / SECTOR);
+                    disk.resize(disk.len() + SECTOR, 0);
+                }
+            }
+        }
+    }
+    Some((disk, unread))
+}
+
+fn little(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(sub(bytes, at, 2)?.try_into().ok()?))
+}
+
+fn long(bytes: &[u8], at: usize) -> Option<usize> {
+    let held = u32::from_le_bytes(sub(bytes, at, 4)?.try_into().ok()?);
+    usize::try_from(held).ok()
 }
 
 fn sub(bytes: &[u8], at: usize, length: usize) -> Option<&[u8]> {
