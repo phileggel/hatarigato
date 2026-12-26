@@ -1,7 +1,14 @@
 # CLAUDE.md
 
-An MCP server that keeps one Hatari (Atari ST) session open for an agent. `README.md` is
-the target: what the product is once built. This file is how the work is done.
+An MCP server that keeps one Hatari (Atari ST) session open for an agent. This file
+is how the work is done. The other documents:
+
+- `README.md` is for a user: what it does, how to install it, and its limits of today.
+- `docs/` is for who uses the tools: `reference.md` holds each tool and what its answer is
+  worth, `lua.md` the scripts.
+- The issues hold what is left to build.
+
+The change that makes a document false brings it up to date.
 
 ## Rules
 
@@ -86,5 +93,5 @@ says its *Done when*.
 Issues are public, whatever the board is. `/run-entry` takes one from Queued to closed,
 and `/run-batch` takes them all and ends the batch.
 
-`README.md` changes only when the target does, never to report progress: what is built and
-what is left is in the issues. No file tells how it came to be; `git log` holds that.
+No document reports progress or promises what is not built. No file tells how it came to
+be; `git log` holds that.
