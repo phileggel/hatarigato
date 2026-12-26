@@ -73,6 +73,9 @@ For another MCP client:
 }
 ```
 
+If your client ends its servers with a signal, `xvfb-run` leaves its display running, one more each
+time. Run by `bash`, it removes it: `bash /usr/bin/xvfb-run -a /path/to/hatarigato`.
+
 ## Limits
 
 - Some tools do not work on every machine yet: pictures of the screen, for example, are
