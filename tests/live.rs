@@ -961,6 +961,7 @@ fn a_program_of_the_floppy_starts_by_itself() {
     for (name, bytes) in [
         ("a disk.st", &disk),
         ("a.msa", &common::floppy::packed(&disk)),
+        ("a.stx", &common::floppy::tracks(&disk)),
     ] {
         let floppy = held.path().join(name);
         fs::write(&floppy, bytes).unwrap();

@@ -53,7 +53,7 @@ struct StartRequest {
     hard_drive: Option<PathBuf>,
     /// Path of a program on that floppy or that hard drive, such as `A:\FOLDER\NAME.PRG` or
     /// `C:\NAME.PRG`: the desktop runs it once the machine has started, with no key and no click.
-    /// One that is not there is refused.
+    /// One that is not there is refused, and so is one of a floppy image whose files cannot be read.
     program: Option<String>,
     /// The machine to emulate. Default: st.
     #[serde(default)]

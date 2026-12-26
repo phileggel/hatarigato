@@ -80,3 +80,34 @@ pub fn packed(disk: &[u8]) -> Vec<u8> {
     }
     held
 }
+
+/// The same, as an .STX image. An odd track says where each of its sectors is, and has them
+/// from the last one to the first, after a mask of bits that change; an even one only holds
+/// them in order.
+pub fn tracks(disk: &[u8]) -> Vec<u8> {
+    let mut held = b"RSY\0\x03\0\x01\0\0\0\xa0\x02\0\0\0\0".to_vec();
+    for (n, track) in disk.chunks(9 * 512).enumerate() {
+        let (number, side) = ((n / 2) as u8, (n % 2) as u8);
+        let told = number % 2 == 1;
+        let mask: u32 = if told { 32 } else { 0 };
+        let size = 16 + track.len() as u32 + if told { 9 * 16 + mask } else { 0 };
+        held.extend(size.to_le_bytes());
+        held.extend(mask.to_le_bytes());
+        held.extend([9, 0, if told { 0x21 } else { 0 }, 0]);
+        // Its length: Hatari takes it in bits for a plain track, and else in bytes.
+        held.extend(if told { 6250_u16 } else { 50000 }.to_le_bytes());
+        held.extend([number | side << 7, 0]);
+        if told {
+            for sector in 0..9_u8 {
+                held.extend((u32::from(8 - sector) * 512).to_le_bytes());
+                held.extend((500 + u16::from(sector) * 5000).to_le_bytes());
+                held.extend([0, 0, number, side, sector + 1, 2, 0, 0, 0, 0]);
+            }
+            held.extend([0; 32]);
+            held.extend(track.rchunks(512).flatten());
+        } else {
+            held.extend(track);
+        }
+    }
+    held
+}
