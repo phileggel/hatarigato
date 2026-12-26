@@ -37,8 +37,16 @@ fn places() -> Places {
     let memory = next(4);
     let mut others = vec![("TT memory in KiB", next(4), 4)];
     // The image, the file in its archive, whether the drive is there and its heads.
-    let first = next(2 * PATH + 5);
-    let second = next(2 * PATH + 5);
+    let [first, second] = [
+        ["drive A", "heads of drive A"],
+        ["drive B", "heads of drive B"],
+    ]
+    .map(|[there, heads]| {
+        let image = next(2 * PATH);
+        others.push((there, next(1), 1));
+        others.push((heads, next(4), 4));
+        image
+    });
     let mut drives = vec![(next(1), "a folder as a hard drive")];
     next(PATH);
     for name in ["an ACSI drive", "a SCSI drive"] {
@@ -156,15 +164,28 @@ pub fn take(state: &mut [u8], session: &Session, floppies: [&[u8]; 2]) -> Result
     let memory = |state: &[u8]| number(state, places.memory, 4);
     let machine = |state: &[u8]| number(state, places.machine, 4);
     // The order is Hatari 2.6.1's. In its own state, all that is known is to be where expected.
-    let rom = session.image.get(..48).map(|head| find(own, head));
+    // Hatari writes the path of the ROM image its own way: less any "..".
+    let tos = path(own, places.tos).to_vec();
+    let name = session.tos.rsplit(|byte| *byte == b'/').next();
     let known = own.len() > end
-        && path(own, places.tos) == session.tos
+        && name.is_some_and(|name| !name.is_empty() && tos.ends_with(name))
         && memory(own) == session.memory_kib
         && machine(own) as usize == session.machine;
-    let rom = match rom.as_deref() {
-        Some([rom]) if known && rom + session.image.len() <= own.len() => *rom,
-        _ => return Err("how this version of Hatari writes its states is not known".into()),
+    let changed = |state: &[u8], at: usize| {
+        let held = state.get(at..at + session.image.len())?;
+        let both = held.iter().zip(session.image);
+        Some(both.filter(|(held, image)| held != image).count())
     };
+    let whole = |state: &[u8], at| changed(state, at).filter(|changed| *changed <= PATCHED);
+    // The ROM comes after the whole of the memory, which can hold a copy of it, and before the
+    // floppies, which can too.
+    let after = end + session.memory_kib as usize * 1024;
+    let head = session.image.get(..48).filter(|_| known);
+    let rom = head.and_then(|head| {
+        let mut places = find(own, head).into_iter();
+        places.find(|at| *at >= after && whole(own, *at).is_some())
+    });
+    let rom = rom.ok_or("how this version of Hatari writes its states is not known")?;
     if state.len() <= end || state[..VERSION] != own[..VERSION] || !state.ends_with(&END) {
         return Err("it is no state of this version of Hatari".into());
     }
@@ -184,47 +205,51 @@ pub fn take(state: &mut [u8], session: &Session, floppies: [&[u8]; 2]) -> Result
     if !path(state, places.cartridge).is_empty() {
         return Err("its machine has a cartridge, which is not in it".into());
     }
-    // Memories of one size: the ROM is at one place.
-    let held = state.get(rom..rom + session.image.len());
-    let patched = held.map_or(usize::MAX, |held| {
-        let both = held.iter().zip(session.image);
-        both.filter(|(held, image)| held != image).count()
+    let settings = places.others.iter().filter_map(|(name, at, length)| {
+        let (value, was) = (number(state, *at, *length), number(own, *at, *length));
+        (value != was).then_some(Setting { name, value, was })
     });
-    if patched > PATCHED {
-        return Err("its ROM is not the ROM image of this session".into());
+    let settings: Vec<_> = settings.collect();
+    // The captures, the mouse and the search of the code go by the machine's name for these.
+    for one in &settings {
+        if ["extended VDI resolution", "CPU level"].contains(&one.name) {
+            let Setting { name, value, was } = one;
+            return Err(format!(
+                "its {name} is {value}, and {was} is the only one that this server knows"
+            ));
+        }
     }
-    put(state, places.tos, session.tos);
+    // Memories of one size: the ROM is at one place.
+    let patched = whole(state, rom).ok_or("its ROM is not the ROM image of this session")?;
+    put(state, places.tos, &tos);
     for (at, new) in places.disks.into_iter().zip(floppies) {
         let old = path(state, at).to_vec();
         if old.is_empty() {
             continue;
         }
         // The settings name it, and so does the drive, after its bytes and their number.
-        let named = find(state, &[&old[..], b"\0"].concat());
-        let [first, drive] = named[..] else {
+        // That number has four bytes, the last of them a zero: one path can end another.
+        let named = find(&state[rom..], &[b"\0", &old[..], b"\0"].concat());
+        let [drive] = named[..] else {
             return Err("where it names its floppy cannot be told".into());
         };
-        if first != at || drive < rom || drive + PATH > state.len() {
+        let drive = rom + drive + 1;
+        if drive + PATH > state.len() {
             return Err("where it names its floppy cannot be told".into());
         }
-        put(state, first, new);
+        put(state, at, new);
         put(state, drive, new);
     }
-    let settings = places.others.iter().filter_map(|(name, at, length)| {
-        let (value, was) = (number(state, *at, *length), number(own, *at, *length));
-        (value != was).then_some(Setting { name, value, was })
-    });
-    Ok(Taken {
-        patched,
-        settings: settings.collect(),
-    })
+    Ok(Taken { patched, settings })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TOS: &[u8] = b"/a/tos.img";
+    /// As the session has it, and as Hatari writes it.
+    const TOS: &[u8] = b"/a/b/../tos.img";
+    const WRITTEN: &[u8] = b"/a/tos.img";
 
     fn image() -> Vec<u8> {
         // Nothing in it is there twice.
@@ -244,11 +269,15 @@ mod tests {
         let (_, at, length) = places.others[places.others.len() - 1];
         let mut state = vec![0; at + length];
         state[..5].copy_from_slice(b"2.6.1");
-        put(&mut state, places.tos, TOS);
+        put(&mut state, places.tos, WRITTEN);
         state[places.memory..places.memory + 4].copy_from_slice(&1024u32.to_le_bytes());
         put(&mut state, places.disks[0], floppy);
+        // The memory, with a copy of the ROM in it.
+        state.resize(state.len() + (1 << 20), 0);
+        state[at + length + 5000..][..8192].copy_from_slice(&image());
         state.extend([0; 100]);
         state.extend(image());
+        state.extend(737_280u32.to_le_bytes());
         let drive = state.len();
         state.extend([0; PATH]);
         put(&mut state, drive, floppy);
@@ -282,18 +311,34 @@ mod tests {
             was: 0,
         };
         assert_eq!(taken.settings, [blitter]);
-        assert_eq!(path(&given, places.tos), TOS);
+        assert_eq!(path(&given, places.tos), WRITTEN);
         assert_eq!(find(&given, b"/s/a.st\0").len(), 2);
         assert!(find(&given, b"disk").is_empty());
+
+        // One path is the end of the other.
+        let mut given = state(b"/a.st");
+        put(&mut given, places.disks[1], b"/b/a.st");
+        let drive = given.len() - END.len();
+        given.splice(drive..drive, [0; PATH + 1]);
+        put(&mut given, drive + 1, b"/b/a.st");
+        self::taken(&mut given, &state(b"")).unwrap();
+        assert_eq!(find(&given, b"/s/a.st\0").len(), 2);
+        assert_eq!(find(&given, b"/s/b.st\0").len(), 2);
     }
 
     #[test]
     fn a_state_that_cannot_be_what_it_says_is_refused() {
         let places = places();
         let own = state(b"");
-        let rom = find(&own, &image()[..48])[0];
+        let rom = find(&own, &image()[..48])[1];
+        let other = |name| places.others.iter().find(|one| one.0 == name).unwrap().1;
         type Change<'a> = &'a dyn Fn(&mut Vec<u8>);
-        let cases: [(Change, &str); 9] = [
+        let cases: [(Change, &str); 11] = [
+            (&|one| one[other("CPU level")] = 3, "its CPU level is 3"),
+            (
+                &|one| one[other("extended VDI resolution")] = 1,
+                "resolution is 1",
+            ),
             (&|one| one[4] = b'2', "no state of this version"),
             (&|one| one.truncate(5000), "no state of this version"),
             (
@@ -324,8 +369,8 @@ mod tests {
         given[rom + 100..rom + 110].iter_mut().for_each(|b| *b ^= 1);
         assert_eq!(taken(&mut given, &own).unwrap().patched, 10);
         // A Hatari that writes its states in another order.
-        let other = [&own[..VERSION], b"more", &own[VERSION..]].concat();
-        let refused = taken(&mut state(b""), &other).unwrap_err();
+        let others = [&own[..VERSION], b"more", &own[VERSION..]].concat();
+        let refused = taken(&mut state(b""), &others).unwrap_err();
         assert!(refused.contains("is not known"), "{refused}");
     }
 }

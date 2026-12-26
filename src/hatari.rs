@@ -137,6 +137,15 @@ const NAME: usize = 128;
 /// The pixels of the window for one of the machine's, the size of its screen, and a position.
 type Look = ((i32, i32), (i32, i32), (i32, i32));
 
+/// What is said of a Hatari that could no longer be trusted.
+const ENDED: &str = "The session is ended";
+
+/// The same, said of the Hatari that tries a file for the session.
+fn elsewhere(why: &str) -> String {
+    let ended = "The Hatari that tried it is ended, and the session is as it was";
+    why.replace(ENDED, ended)
+}
+
 /// The most bytes that a state takes: 14 MiB of memory, two floppies, and what Hatari adds.
 const LARGEST: u64 = 64 << 20;
 
@@ -1699,11 +1708,14 @@ impl Hatari {
             memory_kib: self.memory_kib,
             window: false,
         };
-        let refused = |why| {
-            let name = floppy.display();
+        let refused = |why: String| {
+            let (name, why) = (floppy.display(), elsewhere(&why));
             format!("{name}: Hatari does not take this floppy image: {why}")
         };
-        let untried = |why| format!("the floppy image could not be tried: {why}");
+        let untried = |why: String| {
+            let why = elsewhere(&why);
+            format!("the floppy image could not be tried: {why}")
+        };
         let mut other = Hatari::start(&settings).await.map_err(|why| {
             if why.contains(NOT_TAKEN) {
                 refused(why)
@@ -1839,14 +1851,15 @@ impl Hatari {
     pub async fn tried_state(&mut self, from: &Path, own: &[u8]) -> Result<Import, String> {
         let refused = |why: String| format!("{}: {why}", from.display());
         let file = readable(from)?;
-        let packed = fs::read(&file).map_err(|why| refused(why.to_string()))?;
-        if kind(&packed).is_ok() {
+        let mut bytes = unpacked(&file).map_err(refused)?;
+        let packed = File::open(&file).map_err(|why| refused(why.to_string()))?;
+        let packed = GzDecoder::new(packed);
+        let comment = packed.header().and_then(|header| header.comment());
+        if comment.is_some_and(|comment| comment.starts_with(b"hatari ")) {
             return Err(refused(
                 "save_state wrote it, and `load_state` is what takes it".into(),
             ));
         }
-        drop(packed);
-        let mut bytes = unpacked(&file).map_err(refused)?;
         let image = fs::read(&self.tos).map_err(|why| format!("{}: {why}", self.tos.display()))?;
         if !self.kind.ends_with(&format!("{:08x}", sum(&image))) {
             let why = "is no longer the ROM image of the session";
@@ -1877,14 +1890,17 @@ impl Hatari {
             memory_kib: self.memory_kib,
             window: false,
         };
-        let untried = |why| format!("the state could not be tried: {why}");
+        let untried = |why: String| format!("the state could not be tried: {}", elsewhere(&why));
         let mut other = Hatari::start(&settings).await.map_err(untried)?;
         other.freeze().await.map_err(untried)?;
         let done = match other.restore(&bytes, 0).await {
             Ok(()) => other.run_until(NEVER, 5).await.map(drop),
             failed => failed,
         };
-        done.map_err(|why| refused(format!("Hatari does not take this state: {why}")))?;
+        done.map_err(|why| {
+            let why = elsewhere(&why);
+            refused(format!("Hatari does not take this state: {why}"))
+        })?;
         let _ = other.end().await;
         Ok(Import { bytes, taken })
     }
@@ -1938,7 +1954,7 @@ impl Hatari {
     async fn lost(&mut self, why: &str) -> String {
         let _ = self.end().await;
         self.last_words().await;
-        format!("{why}. The session is ended{}", self.log())
+        format!("{why}. {ENDED}{}", self.log())
     }
 
     /// Write one line to stdin. False when nothing reads it any more.

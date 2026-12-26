@@ -1299,8 +1299,8 @@ impl Hatarigato {
     ///
     /// The answer says what was checked against the session, which settings the state changed, and
     /// what cannot be known. A file that is no state of this version of Hatari is refused, and so is
-    /// one of another machine, memory size or ROM, or with a hard drive or a cartridge: the session
-    /// is then as it was. Its floppies are the copies that it holds: the image files are not changed.
+    /// one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge or an
+    /// extended VDI resolution: the session is then as it was. Its floppies are the copies that it holds: the image files are not changed.
     #[tool]
     async fn import_state(
         &self,
@@ -1326,6 +1326,7 @@ impl Hatarigato {
             unchecked: vec![
                 "what was done to the machine before it was saved",
                 "whether a key or a button of the mouse was down",
+                "whether its floppies could be written, which they now can",
                 "the options of Hatari that a state does not hold",
             ],
             state: State::Frozen,

@@ -467,40 +467,69 @@ fn a_state_that_hatari_saved_by_itself_is_taken_and_kept() {
     let sound = fs::read(&by_hand).unwrap();
     fs::write(path("short"), &sound[..sound.len() / 2]).unwrap();
     fs::write(path("text"), "a text").unwrap();
+    // A disk named by mistake is not read whole, nor what a small file unpacks to.
+    let vast = fs::File::create(path("disk")).unwrap();
+    vast.set_len(1 << 30).unwrap();
+    let mut zeros = Command::new("gzip");
+    zeros.stdin(fs::File::open(path("disk")).unwrap());
+    zeros.stdout(fs::File::create(path("zeros")).unwrap());
+    assert!(zeros.status().unwrap().success());
     server
         .call("save_state", json!({"file": path("ours")}))
         .unwrap();
     let before = server.call("registers", json!({})).unwrap();
     fs::create_dir(path("folder")).unwrap();
     let folder = path("folder");
-    let made = |name: &str, options: &[&str]| saved_by_hatari(held.path(), name, options);
-    for (file, why) in [
-        (path("short"), "is damaged"),
-        (path("text"), "it is no state of Hatari"),
-        (path("ours"), "`load_state` is what takes it"),
-        (path("none"), "No such file"),
+    // Each takes some seconds: all at once.
+    let others: [(&str, Vec<&str>, &str); 4] = [
         (
-            made("mega", &["--machine", "megast", "--memsize", "1024"]),
+            "mega",
+            vec!["--machine", "megast", "--memsize", "1024"],
             "it is of another machine: megast",
         ),
         (
-            made("large", &["--machine", "st", "--memsize", "2048"]),
+            "large",
+            vec!["--machine", "st", "--memsize", "2048"],
             "it is of a memory of 2048 KiB",
         ),
         (
-            made(
-                "drive",
-                &[&st[..], &["--harddrive", folder.to_str().unwrap()]].concat(),
-            ),
+            "drive",
+            [&st[..], &["--harddrive", folder.to_str().unwrap()]].concat(),
             "a folder as a hard drive",
         ),
-    ] {
+        (
+            "vdi",
+            [&st[..], &["--vdi", "on"]].concat(),
+            "its extended VDI resolution is 1",
+        ),
+    ];
+    std::thread::scope(|all| {
+        for (name, options, _) in &others {
+            all.spawn(|| saved_by_hatari(held.path(), name, options));
+        }
+    });
+    let others = others.map(|(name, _, why)| (path(name), why));
+    for (file, why) in [
+        (path("short"), "is damaged"),
+        (path("text"), "it is no state of Hatari"),
+        (path("disk"), "it is no state of Hatari"),
+        (path("zeros"), "it is too large"),
+        (path("ours"), "`load_state` is what takes it"),
+        (path("none"), "No such file"),
+    ]
+    .into_iter()
+    .chain(others)
+    {
         let refused = server
             .call("import_state", json!({ "file": file }))
             .unwrap_err();
         assert!(refused.contains(why), "{refused}");
         assert_eq!(server.call("registers", json!({})).unwrap(), before);
     }
+    let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+    let most = status.lines().find(|line| line.starts_with("VmHWM"));
+    let most = most.unwrap().split_whitespace().nth(1).unwrap();
+    assert!(most.parse::<u64>().unwrap() < 300_000, "it took {most} KiB");
     let read = |server: &mut Server| {
         let word = json!({"address": "0x70000", "length": 2});
         server.call("read_memory", word).unwrap()["bytes"].clone()

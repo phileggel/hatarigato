@@ -76,11 +76,12 @@ A state reached by hand, in a Hatari that this server did not start, is not lost
 with the same machine, memory size and ROM image, freeze it, and give the file to `import_state`.
 Then `save_state` makes of it a state like any other.
 
-What is checked: the version of Hatari, the machine, the memory size, the ROM and the checksum of
-the file. A state with a hard drive or a cartridge is refused, since their content is not in it.
+What is checked: the version of Hatari, the machine, the memory size, the processor, the ROM and
+the checksum of the file. A state with a hard drive or a cartridge is refused, since their content
+is not in it, and so is one with an extended VDI resolution, whose screen this server cannot read.
 
-What is not established: how the machine came there, whether a key or a button was down, and the
-options of Hatari that a state does not hold. The settings that it does hold, such as the monitor
+What is not established: how the machine came there, whether a key or a button was down, whether
+its floppies were write-protected, and the options of Hatari that a state does not hold. The settings that it does hold, such as the monitor
 or the blitter, are now those of the machine, and the answer lists those that the session had
 otherwise. A result found from such a state holds for that state, and not for a machine that was
 started here.

@@ -1909,6 +1909,27 @@ fn a_floppy_that_could_not_be_tried_is_not_called_a_bad_one() {
 }
 
 #[test]
+fn a_hatari_that_hangs_on_a_trial_does_not_end_the_session() {
+    let hatari = False::with(
+        SOUND,
+        "[ -e ../hangs ] && debugger() { exec sleep 60; }",
+        "exit 0",
+    );
+    let file = hatari.path("a.st");
+    fs::write(&file, "a").unwrap();
+    let mut server = frozen(&hatari);
+    let pid = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    fs::write(folder.join("../hangs"), "").unwrap();
+    let refused = server
+        .call("insert_floppy", json!({ "file": file }))
+        .unwrap_err();
+    assert!(!refused.contains("The session is ended"), "{refused}");
+    assert!(refused.contains("the session is as it was"), "{refused}");
+    server.call("registers", json!({})).unwrap();
+}
+
+#[test]
 fn a_key_is_pressed_and_released_on_a_running_machine() {
     let hatari = False::sound();
     let press = |code: &str| json!({ "scancode": code });
