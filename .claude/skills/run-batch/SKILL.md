@@ -24,9 +24,10 @@ owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
 3. **Run them.** `/run-entry` for each, in order; one that has a branch or a pull request
    goes on from there. No yes is asked between two issues: one line says what landed, and
    the next starts.
-   - While one waits for `Quality`, the next is prepared in a worktree of its own, unless it
-     needs the first or touches the same code. They land in order: once the first is merged,
-     the other is put on the fresh `main` before its review and its last live run.
+   - Once one is committed, the next may be prepared in a worktree of its own, even on the
+     same files, unless it needs the first. It goes In progress when that worktree is made.
+     They land in order: once the first is merged, the other is put on the fresh `main`
+     before its review and its last live run.
    - A live run has the computer to itself: no build, no test, no gate and no other live run
      beside it. To read and to write is what can be done meanwhile.
    - An issue that waits for the owner is named and left, its question in a comment, with the

@@ -73,8 +73,9 @@ and this file and the project's documents hold only what is this project's own.
 - The `Quality` run of the merge commit is read too. Until it is green, nothing is merged
   except what repairs it, and no batch is tagged. A red one comes first: its cause is
   fixed, or a `flaky` issue is filed and fixed.
-- Never force-push, rewrite published history, bypass a hook, tag or publish a version
-  without the owner's word. The one exception is the `batch/<date>` tag that ends a batch.
+- Never force-push, rewrite published history, bypass a hook, or make a tag, without the
+  owner's word. The one exception is the `batch/<date>` tag that ends a batch. The owner alone
+  publishes a version: the agent prepares its draft.
 
 ## Backlog
 
