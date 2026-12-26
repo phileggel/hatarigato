@@ -8,6 +8,6 @@
     "target": 15
   },
   "flow-audit": {
-    "path_roots": ["src/", "tests/", ".github/", ".claude/", ".githooks/"]
+    "path_roots": ["src/", "docs/", "tests/", ".github/", ".claude/", ".githooks/"]
   }
 }
