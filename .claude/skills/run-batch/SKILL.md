@@ -26,8 +26,8 @@ owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
    the next starts.
    - Once one is committed, the next may be prepared in a worktree of its own, even on the
      same files, unless it needs the first. It goes In progress when that worktree is made.
-     They land in order: once the first is merged, the other is put on the fresh `main`
-     before its review and its last live run.
+     They land in order: once the first is merged or left, the other is put on the
+     fresh `main` before its review and its last live run.
    - A live run has the computer to itself: no build, no test, no gate and no other live run
      beside it. To read and to write is what can be done meanwhile.
    - An issue that waits for the owner is named and left, its question in a comment, with the
