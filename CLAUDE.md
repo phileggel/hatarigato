@@ -93,4 +93,5 @@ says its *Done when*.
 Issues are public, whatever the board is. `/run-entry` takes one from Queued to closed,
 and `/run-batch` takes them all and ends the batch.
 
-No document reports progress or promises what is not built. No file tells how it came to be; `git log` holds that.
+No document reports progress or promises what is not built. No file tells how it came to
+be; `git log` holds that.
