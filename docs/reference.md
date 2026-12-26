@@ -95,4 +95,5 @@ In an open session, the tool `script` takes the path of the same file, and `valu
 Hatari is taken from the `PATH`, or from the file that `$HATARI` names.
 
 The mouse tools need Hatari's window shown, on an X display. A Wayland desktop has one
-through XWayland.
+through XWayland. `move_mouse` and `point_mouse` work in low
+and medium resolution, and not on a TT or a Falcon.

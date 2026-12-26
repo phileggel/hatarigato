@@ -33,7 +33,8 @@ You need:
 
 - Linux on a 64-bit PC (x86-64), recent enough for the ready-made program: Ubuntu 24.04 or
   Debian 13, for example
-- [Hatari](https://www.hatari-emu.org/) 2.6.1 or later
+- [Hatari](https://www.hatari-emu.org/) 2.6.1 or later, on the `PATH` or named by
+  `$HATARI`
 - a ROM image, the system of the Atari: [EmuTOS](https://emutos.sourceforge.io/) is free
 
 Then:
@@ -55,7 +56,8 @@ On an older Linux, build it from source, with Rust and a C compiler:
 
 - Some tools do not work on every machine yet: pictures of the screen, for example, are
   taken in low resolution only, on an ST or a Mega ST.
-- The mouse works only when Hatari's window is shown.
+- The mouse works only when Hatari's window is shown. It is not moved in high resolution, nor
+  on a TT or a Falcon.
 - The tests run on an ST. The other machines are less tried.
 
 ## Learn more
