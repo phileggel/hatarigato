@@ -6,8 +6,8 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 # Run one issue
 
 1. **Pick.** The issue the owner named, or the top of Queued:
-   `gh project item-list 11 --owner phileggel --format json`. Read the whole
-   issue, its comments too: an answer of the owner there wins over the text above it. The
+   `gh project item-list 11 --owner phileggel --limit 500 --format json`. Read the
+   whole issue, its comments too: an answer of the owner there wins over the text above it. The
    agent comments under the owner's account: it opens an answer that it records with
    `From the owner, <date>:`, and asks who speaks in a comment without it that would change
    the work. The *Done when* of a feature or a bug changes only on the owner's word, kept in
@@ -20,8 +20,8 @@ description: Take one hatarigato issue from Queued to closed - pick it, build it
 4. **Run it for real.** For a tool:
    `TOS=<image> xvfb-run -a cargo test -- --ignored`. Ask where a ROM image is
    if none is known. A step that was not run is reported as not run.
-5. **Review.** A branch cut from another one waits until that one is merged, then is put on a
-   fresh `main`, without the other's commits. Commit, so that new files are read too, then one `/code-review medium` of the
+5. **Review.** A branch prepared while another one was landing waits until that one is merged
+   or left, then is put on the fresh `main`. Commit, so that new files are read too, then one `/code-review medium` of the
    branch. Settle each finding as `CLAUDE.md` says, and read the diff for what its rule 2
    bans.
 6. **Land.** One commit, its corrections as fixups. For a tool, run step 4
