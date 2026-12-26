@@ -22,7 +22,8 @@ no session open, by the command `hatarigato run`: the
 result are the same.
 
 `start` and `stop` are not there: a script works on a session that is already open, and the
-command opens one for it.
+command opens one for it. Nor is `import_state`: save the state again with `save_state`, and the
+script loads that.
 
 ## Values given to a script
 

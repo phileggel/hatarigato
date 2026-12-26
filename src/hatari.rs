@@ -31,6 +31,7 @@ use tokio::time::{sleep, timeout};
 use crate::floppy;
 use crate::mouse::Mouse;
 use crate::screen;
+use crate::state;
 
 /// The oldest Hatari this is known to drive.
 const OLDEST: [u32; 3] = [2, 6, 1];
@@ -135,6 +136,15 @@ const NAME: usize = 128;
 
 /// The pixels of the window for one of the machine's, the size of its screen, and a position.
 type Look = ((i32, i32), (i32, i32), (i32, i32));
+
+/// The most bytes that a state takes: 14 MiB of memory, two floppies, and what Hatari adds.
+const LARGEST: u64 = 64 << 20;
+
+/// A state that Hatari saved by itself, once it was tried.
+pub struct Import {
+    bytes: Vec<u8>,
+    taken: state::Taken,
+}
 
 /// A picture that stays for some frames.
 pub struct Picture {
@@ -1788,6 +1798,11 @@ impl Hatari {
             let why = "is no longer the ROM image it was saved with";
             return Err(refused(&format!("{} {why}", tos.display())));
         }
+        self.restore(&state, held).await
+    }
+
+    /// Have Hatari load a state that was checked, with these buttons down.
+    async fn restore(&mut self, state: &[u8], held: u8) -> Result<(), String> {
         fs::write(self.folder.path().join("load"), state)
             .map_err(|why| format!("nothing was loaded: {why}"))?;
         // The state holds what the keyboard chip knows of the buttons, and not what Hatari's window
@@ -1809,6 +1824,75 @@ impl Hatari {
             return Err(self.lost(&why).await);
         }
         Ok(())
+    }
+
+    /// A state of the frozen machine as Hatari writes it, to know how it does.
+    pub async fn own_state(&mut self) -> Result<Vec<u8>, String> {
+        let file = self.cleared("save")?;
+        let told = self.ask("statesave save").await?;
+        unpacked(&file)
+            .map_err(|why| format!("Hatari did not save a state: {why}\n{}", said(&told)))
+    }
+
+    /// Check a state that Hatari saved by itself against the session, and have another Hatari load
+    /// it first: one that fails there costs this one nothing.
+    pub async fn tried_state(&mut self, from: &Path, own: &[u8]) -> Result<Import, String> {
+        let refused = |why: String| format!("{}: {why}", from.display());
+        let file = readable(from)?;
+        let packed = fs::read(&file).map_err(|why| refused(why.to_string()))?;
+        if kind(&packed).is_ok() {
+            return Err(refused(
+                "save_state wrote it, and `load_state` is what takes it".into(),
+            ));
+        }
+        drop(packed);
+        let mut bytes = unpacked(&file).map_err(refused)?;
+        let image = fs::read(&self.tos).map_err(|why| format!("{}: {why}", self.tos.display()))?;
+        if !self.kind.ends_with(&format!("{:08x}", sum(&image))) {
+            let why = "is no longer the ROM image of the session";
+            return Err(format!("{} {why}", self.tos.display()));
+        }
+        // Hatari looks at these files to know whether the floppies can be written.
+        let folder = format!("state-{}", self.marker());
+        let folder = self.folder.path().join(folder);
+        let floppies = [folder.join("a.st"), folder.join("b.st")];
+        fs::create_dir(&folder)
+            .and_then(|()| floppies.iter().try_for_each(|file| fs::write(file, "")))
+            .map_err(|why| format!("no place for the floppies of the state: {why}"))?;
+        let session = state::Session {
+            tos: self.tos.as_os_str().as_bytes(),
+            image: &image,
+            machine: self.machine as usize,
+            memory_kib: self.memory_kib,
+            own,
+        };
+        let names = [&floppies[0], &floppies[1]].map(|file| file.as_os_str().as_bytes());
+        let taken = state::take(&mut bytes, &session, names).map_err(refused)?;
+
+        let settings = Settings {
+            tos: self.tos.clone(),
+            floppy: None,
+            program: None,
+            machine: self.machine,
+            memory_kib: self.memory_kib,
+            window: false,
+        };
+        let untried = |why| format!("the state could not be tried: {why}");
+        let mut other = Hatari::start(&settings).await.map_err(untried)?;
+        other.freeze().await.map_err(untried)?;
+        let done = match other.restore(&bytes, 0).await {
+            Ok(()) => other.run_until(NEVER, 5).await.map(drop),
+            failed => failed,
+        };
+        done.map_err(|why| refused(format!("Hatari does not take this state: {why}")))?;
+        let _ = other.end().await;
+        Ok(Import { bytes, taken })
+    }
+
+    /// Load a state that was tried.
+    pub async fn import(&mut self, state: Import) -> Result<state::Taken, String> {
+        self.restore(&state.bytes, 0).await?;
+        Ok(state.taken)
     }
 
     /// Whether Hatari is gone, and the session with it.
@@ -2399,7 +2483,9 @@ fn kind(state: &[u8]) -> Result<(String, u8, PathBuf), String> {
         .filter(|kind| kind.starts_with(b"hatari "))
         .and_then(|kind| Some(kind.split_at(kind.iter().position(|b| *b == b'\n')?)));
     let Some((kind, tos)) = parts else {
-        return Err("it is not a state that save_state wrote".into());
+        return Err("it is not a state that save_state wrote: \
+                    `import_state` takes one that Hatari saved by itself"
+            .into());
     };
     read.map_err(|why| format!("it is damaged: {why}"))?;
     let tos = PathBuf::from(OsStr::from_bytes(&tos[1..]));
@@ -2409,6 +2495,20 @@ fn kind(state: &[u8]) -> Result<(String, u8, PathBuf), String> {
         None => (&*kind, 0),
     };
     Ok((kind.into(), held, tos))
+}
+
+/// The bytes of a state, out of the gzip file that Hatari writes, once they are checked against
+/// their checksum.
+fn unpacked(file: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(file).map_err(|why| why.to_string())?;
+    let mut bytes = Vec::new();
+    let read = io::Read::take(GzDecoder::new(io::BufReader::new(file)), LARGEST + 1);
+    let read = io::Read::read_to_end(&mut { read }, &mut bytes);
+    read.map_err(|why| format!("it is no state of Hatari, or is damaged: {why}"))?;
+    if bytes.len() as u64 > LARGEST {
+        return Err("it is too large for a state of these machines".into());
+    }
+    Ok(bytes)
 }
 
 /// The absolute path of a file that is there and can be read.

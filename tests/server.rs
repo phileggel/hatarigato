@@ -33,6 +33,7 @@ fn a_client_completes_the_handshake_and_reads_the_list_of_tools() {
             "fast_forward",
             "freeze",
             "hardware",
+            "import_state",
             "insert_floppy",
             "load_state",
             "load_symbols",
