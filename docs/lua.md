@@ -18,7 +18,7 @@ return "it does not change"
 
 The script is given to the tool as a text, or by the path of its file. A file also runs with
 no session open, by the command `hatarigato run`: the
-[README](../README.md#keep-a-script-and-run-it) has it. The functions, the limits and the
+[reference](reference.md#keep-a-script-and-run-it) has it. The functions, the limits and the
 result are the same.
 
 `start` and `stop` are not there: a script works on a session that is already open, and the
