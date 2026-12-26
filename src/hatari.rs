@@ -86,7 +86,7 @@ const TURNS: u16 = 150;
 
 /// How many frames a key is held for: a program that looks at its keys once in a few must see
 /// it down, and the ROM must not repeat it.
-const HELD_FOR: u64 = 5;
+pub const HELD_FOR: u16 = 5;
 
 /// How far the mouse goes in one frame, in pixels: a screen's width takes a fifth of a second.
 const STEP: i32 = 32;
@@ -104,6 +104,14 @@ pub const RIGHT: u8 = 1;
 /// How many frames the machine has to be told of the mouse, and how many times a program has to
 /// bring its pointer where it is asked.
 const SETTLED: u32 = 25;
+
+/// Hatari reads what it is given every 150000 cycles of the machine, 18.7 ms. A frame at 50 Hz is
+/// longer and has one such time at least; at 60 or 71 Hz, or from the middle of a frame, it can be
+/// in the frame after.
+const READ: u32 = 2;
+
+/// How many frames more a frozen machine makes, once it has a button, to be told of it whole.
+const TOLD: u16 = 2;
 const TRIES: u32 = 8;
 
 /// Hatari's own settings. It gives a profile by pages of so many lines, which are to fit in what
@@ -1223,10 +1231,11 @@ impl Hatari {
         }
     }
 
-    /// Press a key of the running machine, hold it for a few frames, and release it.
-    pub async fn press_key(&mut self, scancode: u8) -> Result<(), String> {
+    /// Press a key, hold it for so many frames, and release it. A frozen machine is frozen again at
+    /// the end of the frame in which it has the release.
+    pub async fn press_key(&mut self, scancode: u8, frames: u16) -> Result<(), String> {
         self.hold_back(true).await?;
-        let done = self.key(scancode).await;
+        let done = self.key(scancode, frames).await;
         done.and(self.hold_back(false).await)
     }
 
@@ -1239,15 +1248,20 @@ impl Hatari {
         Ok(())
     }
 
-    async fn key(&mut self, scancode: u8) -> Result<(), String> {
+    async fn key(&mut self, scancode: u8, frames: u16) -> Result<(), String> {
         // In hexadecimal: a lone digit would be the character.
         let down = self
-            .tell(&format!("hatari-event keydown {scancode:#04x}"))
+            .give(&format!("hatari-event keydown {scancode:#04x}"))
             .await?;
-        let held = self.runs_for(HELD_FOR).await;
+        // A frozen machine makes the last of these frames to have the release.
+        let held = match (self.frozen, frames) {
+            (true, 1) => Ok(()),
+            (true, _) => self.runs_for(frames - 1).await,
+            (false, _) => self.runs_for(frames).await,
+        };
         // Whatever came of the press: no key is left down.
         let up = self
-            .tell(&format!("hatari-event keyup {scancode:#04x}"))
+            .give(&format!("hatari-event keyup {scancode:#04x}"))
             .await?;
         held?;
         if [&down, &up]
@@ -1262,8 +1276,12 @@ impl Hatari {
         Ok(())
     }
 
-    /// Wait until the running machine has made so many frames.
-    async fn runs_for(&mut self, frames: u64) -> Result<(), String> {
+    /// Let the frozen machine make so many frames, or wait until the running one has.
+    async fn runs_for(&mut self, frames: u16) -> Result<(), String> {
+        if self.frozen {
+            return self.run_until(NEVER, frames).await.map(drop);
+        }
+        let frames = u64::from(frames);
         let mut first = None;
         // The fifo is read once a frame: that many questions are more than enough.
         for _ in 0..10 * frames {
@@ -1275,6 +1293,37 @@ impl Hatari {
             }
         }
         Err(format!("the machine did not make {frames} frames"))
+    }
+
+    /// Let the frozen machine make one frame, or wait for about as long as the running one takes.
+    async fn goes_on(&mut self) -> Result<(), String> {
+        if self.frozen {
+            return self.runs_for(1).await;
+        }
+        sleep(FRAME).await;
+        Ok(())
+    }
+
+    /// Give the machine a line by the fifo, and what Hatari wrote until it had it. A frozen one
+    /// makes the frame in which it has it, with all that its window was sent before.
+    async fn give(&mut self, line: &str) -> Result<String, String> {
+        if !self.frozen {
+            return self.tell(line).await;
+        }
+        let had = self.marker();
+        let from = self.output.end();
+        if self.send(&format!("{line}\nhatari-debug e {had}")) != Ok(true) {
+            return Err(self.unasked().await);
+        }
+        for _ in 0..READ {
+            self.runs_for(1).await?;
+            let told = self.output.since(from);
+            if told.contains(&value(had)) {
+                return Ok(told);
+            }
+        }
+        // It would have it later, at a frame that nobody chose.
+        Err(self.lost("Hatari did not take what it was given").await)
     }
 
     /// Give the running machine a line by the fifo, and what Hatari wrote until it had it.
@@ -1300,7 +1349,7 @@ impl Hatari {
         )
     }
 
-    /// Move the mouse of the running machine by so many of its pixels, in small steps, and check
+    /// Move the mouse of the machine by so many of its pixels, in small steps, and check
     /// what its keyboard chip tells the program.
     pub async fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), String> {
         let zoom = self.look(None).await?.0;
@@ -1341,7 +1390,9 @@ impl Hatari {
                 if at == to {
                     return Ok(());
                 }
-                sleep(FRAME * 3).await;
+                for _ in 0..3 {
+                    self.goes_on().await?;
+                }
             }
         }
         Err(format!(
@@ -1350,7 +1401,7 @@ impl Hatari {
         ))
     }
 
-    /// Press a button of the running machine's mouse, hold it for a few frames, and release it.
+    /// Press a button of the machine's mouse, hold it for a few frames, and release it.
     pub async fn click(&mut self, button: u8) -> Result<(), String> {
         self.can_push(button, true)?;
         let mouse = Arc::new(self.mouse().await?);
@@ -1370,7 +1421,7 @@ impl Hatari {
         done.and(self.hold_back(false).await)
     }
 
-    /// Click the left button of the running machine's mouse twice, as fast as its desktop wants
+    /// Click the left button of the machine's mouse twice, as fast as its desktop wants
     /// it. Hatari counts the frames of it: 3 down, 4 up and 4 down, however fast the machine is.
     pub async fn double_click(&mut self) -> Result<(), String> {
         self.can_push(LEFT, true)?;
@@ -1378,7 +1429,7 @@ impl Hatari {
         // It would else take a click of the last frames for the first of the two.
         self.runs_for(8).await?;
         let from = self.trace(Some(MOUSE)).await?;
-        let mut done = self.tell("hatari-event doubleclick").await.map(drop);
+        let mut done = self.give("hatari-event doubleclick").await.map(drop);
         if done.is_ok() {
             done = self.runs_for(16).await;
         }
@@ -1395,7 +1446,7 @@ impl Hatari {
         }
     }
 
-    /// Press or release a button of the running machine's mouse.
+    /// Press or release a button of the machine's mouse.
     pub async fn press_button(&mut self, button: u8, down: bool) -> Result<(), String> {
         self.can_push(button, down)?;
         let mouse = Arc::new(self.mouse().await?);
@@ -1447,8 +1498,14 @@ impl Hatari {
             self.held ^= button;
         }
         let mut told = Vec::new();
-        for _ in 0..SETTLED {
-            sleep(FRAME).await;
+        for _ in 0..if self.frozen { 1 } else { SETTLED } {
+            if self.frozen {
+                // As many frames each time: the caller can count on them.
+                self.taken(mouse).await?;
+                self.runs_for(TOLD).await?;
+            } else {
+                sleep(FRAME).await;
+            }
             from = self.told_by_mouse(from, &mut told);
             if packets(&told).any(|(buttons, ..)| (buttons & button != 0) == down) {
                 return Ok(());
@@ -1459,6 +1516,12 @@ impl Hatari {
             self.held ^= button;
         }
         Err(UNTOLD.into())
+    }
+
+    /// Let the frozen machine have what was sent to its window, in the frame it makes.
+    async fn taken(&mut self, mouse: &Arc<Mouse>) -> Result<(), String> {
+        arrived(mouse).await?;
+        self.give("hatari-debug e 0").await.map(drop)
     }
 
     async fn mouse(&self) -> Result<Mouse, String> {
@@ -1477,10 +1540,13 @@ impl Hatari {
         }
     }
 
-    /// Stop the machine for an instant to see how many pixels of the window one of its own
+    /// Stop the machine for an instant, if it runs, to see how many pixels of the window one of its own
     /// takes, the size of its screen, and the position kept at two addresses.
     async fn look(&mut self, kept: Option<[u32; 2]>) -> Result<Look, String> {
-        self.freeze().await?;
+        let ran = !self.frozen;
+        if ran {
+            self.freeze().await?;
+        }
         let seen = async {
             let mode = self.read_memory(0xff8260, 1).await?[0] & 3;
             let mut at = [0; 2];
@@ -1499,7 +1565,7 @@ impl Hatari {
             Ok((zoom, size, (at[0], at[1])))
         }
         .await;
-        if !self.ended() {
+        if ran && !self.ended() {
             self.resume().await?;
         }
         seen
@@ -1507,7 +1573,7 @@ impl Hatari {
 
     /// Move the mouse smoothly, and give the move that the machine's keyboard chip told.
     async fn glide(&mut self, x: i32, y: i32, zoom: (i32, i32)) -> Result<(i32, i32), String> {
-        let mut mouse = self.mouse().await?;
+        let mut mouse = Arc::new(self.mouse().await?);
         let mut from = self.trace(Some(MOUSE)).await?;
         let mut told = Vec::new();
         let sum = |told: &[u8]| packets(told).fold((0, 0), |sum, (_, x, y)| (sum.0 + x, sum.1 + y));
@@ -1515,19 +1581,31 @@ impl Hatari {
         let mut sent = Ok(());
         for step in 1..=steps {
             let part = |all: i32| all * step / steps - all * (step - 1) / steps;
-            sent = sent.and_then(|()| mouse.by(part(x) * zoom.0, part(y) * zoom.1));
-            sleep(FRAME).await;
+            if sent.is_ok() {
+                // Whoever else had it, to wait for the display, is done with it.
+                let mouse = Arc::get_mut(&mut mouse).ok_or("the X display does not answer")?;
+                let by = mouse.by(part(x) * zoom.0, part(y) * zoom.1);
+                sent = by.map_err(no_window);
+            }
+            if sent.is_err() {
+                break;
+            }
+            if self.frozen {
+                self.taken(&mouse).await?;
+            } else {
+                sleep(FRAME).await;
+            }
             from = self.told_by_mouse(from, &mut told);
         }
         for _ in 0..SETTLED {
-            if sum(&told) == (x, y) {
+            if sent.is_err() || sum(&told) == (x, y) {
                 break;
             }
-            sleep(FRAME).await;
+            self.goes_on().await?;
             from = self.told_by_mouse(from, &mut told);
         }
         self.trace(None).await?;
-        sent.map_err(no_window)?;
+        sent?;
         Ok(sum(&told))
     }
 
@@ -1982,6 +2060,16 @@ async fn push_button(mouse: &Arc<Mouse>, button: u8, down: bool) -> Result<(), S
     let sent = tokio::task::spawn_blocking(move || mouse.button(number(button), down));
     match timeout(ANSWER, sent).await {
         Ok(Ok(sent)) => sent.map_err(no_window),
+        _ => Err("the X display does not answer".into()),
+    }
+}
+
+/// Wait until Hatari has all that was sent to its window, to read once the machine runs.
+async fn arrived(mouse: &Arc<Mouse>) -> Result<(), String> {
+    let mouse = mouse.clone();
+    let there = tokio::task::spawn_blocking(move || mouse.arrived());
+    match timeout(ANSWER, there).await {
+        Ok(Ok(there)) => there.map_err(no_window),
         _ => Err("the X display does not answer".into()),
     }
 }
@@ -2850,12 +2938,61 @@ mod tests {
             hatari.resume().await.unwrap();
             run(&mut hatari, program).await.unwrap();
             sleep(Duration::from_millis(200)).await;
-            hatari.press_key(0x05).await.unwrap();
+            hatari.press_key(0x05, 5).await.unwrap();
             hatari.freeze().await.unwrap();
             let held = hatari.read_memory(0x60000, 3).await.unwrap();
             assert_eq!(held, [0x05, 0x85, 0xee]);
             hatari.resume().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a ROM image in $TOS"]
+    async fn a_frozen_machine_has_the_key_at_the_frame_it_is_given_for() {
+        let mut hatari = started().await;
+        // At 50 Hz, whatever the ROM image is for: move.b #2,$ffff820a; bra *
+        run(&mut hatari, "$11 $fc $00 $02 $82 $0a $60 $fe")
+            .await
+            .unwrap();
+        hatari.freeze().await.unwrap();
+        // To the start of a frame, and of the first whole one at that rate.
+        hatari.run_until(NEVER, 3).await.unwrap();
+        for frames in [1, 2, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1] {
+            hatari.trace(Some(MOUSE)).await.unwrap();
+            let (now, from) = (hatari.frame().await.unwrap(), hatari.output.end());
+            hatari.press_key(0x39, frames).await.unwrap();
+            assert!(hatari.frozen);
+            let frames = u64::from(frames);
+            assert_eq!(hatari.frame().await.unwrap(), now + frames + 1);
+            // The byte of the release can be still to go.
+            hatari.run_until(NEVER, 1).await.unwrap();
+            let told = hatari.output.since(from);
+            let at = |byte: &str| -> u64 {
+                let line = told.lines().find(|line| line.contains(byte)).unwrap();
+                let frame = line.split("VBL=").nth(1).unwrap();
+                frame.split(' ').next().unwrap().parse().unwrap()
+            };
+            assert_eq!(at("tsr=0x39") - now, 0);
+            assert_eq!(at("tsr=0xb9") - now, frames);
+        }
+        // At 60 Hz, one frame in nine has no time at which Hatari reads: it is the next one.
+        hatari.resume().await.unwrap();
+        run(&mut hatari, "$11 $fc $00 $00 $82 $0a $60 $fe")
+            .await
+            .unwrap();
+        hatari.freeze().await.unwrap();
+        hatari.run_until(NEVER, 3).await.unwrap();
+        let mut made = Vec::new();
+        for _ in 0..18 {
+            let now = hatari.frame().await.unwrap();
+            hatari.give("hatari-debug e 0").await.unwrap();
+            made.push(hatari.frame().await.unwrap() - now);
+        }
+        assert_eq!(
+            made.iter().filter(|made| **made == 2).count(),
+            2,
+            "{made:?}"
+        );
     }
 
     #[tokio::test]

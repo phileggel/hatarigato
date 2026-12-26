@@ -1239,7 +1239,11 @@ fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
     let frames = |folder: &str, frames: u32| json!({"folder": folder, "frames": frames});
     let new = hatari.path("new");
     let calls = [
-        ("press_key", json!({"scancode": "0x39"}), "(0x39)".into()),
+        (
+            "press_key",
+            json!({"scancode": "0x39", "frames": 501}),
+            "(0x39, 501)".into(),
+        ),
         (
             "capture_code",
             code("0x70000", 0),
@@ -1297,11 +1301,7 @@ fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
     let mut both = 0;
     for state in ["running", "frozen"] {
         for (tool, request, call) in &calls {
-            // What the two of them take is another test's.
-            let Err(refused) = server.call(tool, request.clone()) else {
-                assert_eq!((*tool, state), ("press_key", "running"));
-                continue;
-            };
+            let refused = server.call(tool, request.clone()).unwrap_err();
             let text = json!({"script": format!("\n{tool}{call}")});
             let why = server.call("script", text).unwrap_err();
             assert_eq!(why, format!("script:2: {refused}\nThe machine is {state}."));
@@ -1311,7 +1311,7 @@ fn a_script_is_refused_what_the_tools_are_and_for_the_same_reason() {
             server.call("freeze", json!({})).unwrap();
         }
     }
-    assert_eq!(both, 2 * calls.len() - 1);
+    assert_eq!(both, 2 * calls.len());
     let middle = json!({"script": "mouse_button('middle', 'click')"});
     let refused = server.call("script", middle).unwrap_err();
     assert!(refused.contains("unknown variant `middle`"), "{refused}");
@@ -1918,7 +1918,10 @@ fn a_key_is_pressed_and_released_on_a_running_machine() {
     let folder = children(server.child.id())[0];
     let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
     let done = server.call("press_key", press("0x5")).unwrap();
-    assert_eq!(done, json!({"scancode": "0x05", "state": "running"}));
+    assert_eq!(
+        done,
+        json!({"scancode": "0x05", "frames": 5, "state": "running"})
+    );
     // Hatari takes a lone digit for a character.
     let events = fs::read_to_string(folder.join("events")).unwrap();
     assert_eq!(events, "keydown 0x05\nkeyup 0x05\n");
@@ -1928,9 +1931,11 @@ fn a_key_is_pressed_and_released_on_a_running_machine() {
         let refused = server.call("press_key", press(none)).unwrap_err();
         assert!(refused.contains("is no key of an ST"), "{none}: {refused}");
     }
-    server.call("freeze", json!({})).unwrap();
-    let refused = server.call("press_key", press("0x39")).unwrap_err();
-    assert_eq!(refused, "the machine is frozen");
+    for frames in [0, 501] {
+        let long = json!({"scancode": "0x39", "frames": frames});
+        let refused = server.call("press_key", long).unwrap_err();
+        assert_eq!(refused, "frames: a key is held for 1 to 500");
+    }
     assert_eq!(fs::read_to_string(folder.join("events")).unwrap(), events);
 
     let hatari = False::with(
@@ -1977,6 +1982,50 @@ fn a_key_is_held_for_frames_and_never_left_down() {
     assert_eq!(refused, "the machine did not make 5 frames");
     let events = fs::read_to_string(folder.join("events")).unwrap();
     assert_eq!(events, "keydown 0x39\nkeyup 0x39\n");
+}
+
+/// What the machine does at each frame it makes: it reads its fifo, which the test fills.
+const READS: &str = r#"hit() {
+        while [ -e "$0.reads" ] && [ ${lines:-0} -lt 2 ]; do
+            read -r _ word value <&3; lines=$((${lines:-0} + 1))
+            case $word in keydown | keyup) event "$word" "$value" ;; e) value "$value" ;; esac
+        done
+        lines=0; turn=$((${turn:-0} + 1))
+        # The frames between the press and the release have nothing to read.
+        case $turn in 1) mv "$0.reads" "$0.kept" ;; 2) mv "$0.kept" "$0.reads" ;; esac
+        echo '2. CPU breakpoint condition(s) matched 1 times.'
+    }"#;
+
+#[test]
+fn a_frozen_machine_has_the_key_and_stays_frozen() {
+    let hatari = False::with(SOUND, READS, "exit 0");
+    let mut server = frozen(&hatari);
+    let folder = children(server.child.id())[0];
+    let folder = fs::read_link(format!("/proc/{folder}/cwd")).unwrap();
+    fs::write(hatari.path("hatari.reads"), "").unwrap();
+    let key = json!({"scancode": "0x39", "frames": 7});
+    let done = server.call("press_key", key).unwrap();
+    assert_eq!(
+        done,
+        json!({"scancode": "0x39", "frames": 7, "made": 0, "state": "frozen"})
+    );
+    let events = fs::read_to_string(folder.join("events")).unwrap();
+    assert_eq!(events, "keydown 0x39\nkeyup 0x39\n");
+    server.call("registers", json!({})).unwrap();
+}
+
+#[test]
+fn a_key_that_hatari_does_not_take_at_the_next_frame_ends_the_session() {
+    // It makes the frame and leaves its fifo unread.
+    let hatari = False::sound();
+    let mut server = frozen(&hatari);
+    let refused = server
+        .call("press_key", json!({"scancode": "0x39"}))
+        .unwrap_err();
+    let why = "Hatari did not take what it was given. The session is ended";
+    assert!(refused.starts_with(why), "{refused}");
+    let refused = server.call("registers", json!({})).unwrap_err();
+    assert_eq!(refused, "no session is up");
 }
 
 #[test]
@@ -2032,7 +2081,7 @@ fn the_mouse_is_refused_where_it_cannot_be_moved() {
     server.call("freeze", json!({})).unwrap();
     for (tool, call) in &calls {
         let refused = server.call(tool, call.clone()).unwrap_err();
-        assert!(refused.contains("the machine is frozen"), "{refused}");
+        assert!(refused.contains("this session has none"), "{refused}");
     }
 }
 
