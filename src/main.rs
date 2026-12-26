@@ -53,7 +53,9 @@ struct StartRequest {
     /// The size of its memory in KiB, such as 512, 1024, 2048 or 4096. Default: 1024.
     #[serde(default = "one_mib")]
     memory_kib: u32,
-    /// Whether Hatari's window is shown. Hidden, no display is needed. Default: true.
+    /// Whether Hatari's window is shown. Hidden, no display is needed, and the mouse cannot be
+    /// used. Shown, it can be on a virtual display, with nothing on the screen of the user, when
+    /// this server was started by `xvfb-run -a hatarigato`. Default: true.
     #[serde(default = "shown")]
     window: bool,
 }

@@ -309,7 +309,9 @@ impl Hatari {
         );
         if settings.window && !has_display() {
             return Err("no display to show Hatari's window on: \
-                        neither $DISPLAY nor $WAYLAND_DISPLAY is set"
+                        neither $DISPLAY nor $WAYLAND_DISPLAY is set. \
+                        A virtual one does, when this server is started by \
+                        `xvfb-run -a hatarigato`"
                 .into());
         }
 
@@ -1539,7 +1541,8 @@ impl Hatari {
         if !self.window {
             return Err(
                 "the mouse goes through Hatari's window, and this session has none: \
-                        start it with `window`"
+                        start it with `window`. The window can be on a virtual display, and on no \
+                        screen, when this server is started by `xvfb-run -a hatarigato`"
                     .into(),
             );
         }

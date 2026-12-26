@@ -52,12 +52,34 @@ On an older Linux, build it from source, with Rust and a C compiler:
 
     cargo install --locked --git https://github.com/phileggel/hatarigato --tag <version>
 
+### Use the mouse with no window on your screen
+
+The mouse needs Hatari's window. To have it on no screen, or on a computer that has none, start
+hatarigato on a virtual display. `xvfb-run` makes one; it comes with the package `xvfb` of
+Debian and Ubuntu. For Claude Code:
+
+    claude mcp add hatarigato -- xvfb-run -a /path/to/hatarigato
+
+For another MCP client:
+
+```json
+{
+  "mcpServers": {
+    "hatarigato": {
+      "command": "xvfb-run",
+      "args": ["-a", "/path/to/hatarigato"]
+    }
+  }
+}
+```
+
 ## Limits
 
 - Some tools do not work on every machine yet: pictures of the screen, for example, are
   taken in low resolution only, on an ST or a Mega ST.
-- The mouse works only when Hatari's window is shown. It is not moved in high resolution, nor
-  on a TT or a Falcon.
+- The mouse works only when Hatari's window is shown, on your screen or on
+  [a virtual one](#use-the-mouse-with-no-window-on-your-screen). It is not moved in high
+  resolution, nor on a TT or a Falcon.
 - The tests run on an ST. The other machines are less tried.
 
 ## Learn more

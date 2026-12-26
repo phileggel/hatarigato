@@ -31,8 +31,13 @@ impl Server {
     }
 
     pub fn start_in(folder: &str, env: &[(&str, &str)]) -> Self {
+        Self::start_by(Self::command(folder, env))
+    }
+
+    /// The built program, started by a command of its own.
+    pub fn start_by(command: Command) -> Self {
         let (sender, lines) = channel();
-        let mut server = Self::start_read_by(folder, env, |stdout| {
+        let mut server = Self::read_by(command, |stdout| {
             thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     if sender.send(line).is_err() {
@@ -50,9 +55,17 @@ impl Server {
         env: &[(&str, &str)],
         reader: impl FnOnce(ChildStdout),
     ) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hatarigato"))
-            .current_dir(folder)
-            .envs(env.iter().copied())
+        Self::read_by(Self::command(folder, env), reader)
+    }
+
+    fn command(folder: &str, env: &[(&str, &str)]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hatarigato"));
+        command.current_dir(folder).envs(env.iter().copied());
+        command
+    }
+
+    fn read_by(mut command: Command, reader: impl FnOnce(ChildStdout)) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

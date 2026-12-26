@@ -97,5 +97,6 @@ In an open session, the tool `script` takes the path of the same file, and `valu
 Hatari is taken from the `PATH`, or from the file that `$HATARI` names.
 
 The mouse tools need Hatari's window shown, on an X display. A Wayland desktop has one
-through XWayland. `move_mouse` and `point_mouse` work in low
-and medium resolution, and not on a TT or a Falcon.
+through XWayland. The display can be a virtual one, such as Xvfb: `xvfb-run -a hatarigato`
+starts the server on it, and no window opens on the screen. `move_mouse` and `point_mouse`
+work in low and medium resolution, and not on a TT or a Falcon.
