@@ -243,6 +243,7 @@ fn a_shown_window_with_no_display_is_refused() {
     let request = json!({"tos": hatari.path("tos.img")});
     let refused = server.call("start", request).unwrap_err();
     assert!(refused.starts_with("no display"), "{refused}");
+    assert!(refused.contains("`xvfb-run -a hatarigato`"), "{refused}");
     server.call("start", hatari.request()).unwrap();
 }
 
@@ -2099,6 +2100,7 @@ fn the_mouse_is_refused_where_it_cannot_be_moved() {
     for (tool, call) in &calls {
         let refused = server.call(tool, call.clone()).unwrap_err();
         assert!(refused.contains("this session has none"), "{refused}");
+        assert!(refused.contains("`xvfb-run -a hatarigato`"), "{refused}");
     }
     for far in [3201, i32::MIN] {
         let refused = server.call("move_mouse", to(far)).unwrap_err();

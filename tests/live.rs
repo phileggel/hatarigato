@@ -70,6 +70,41 @@ fn hidden_it_needs_no_display_and_shown_it_opens_one() {
     let mut server = started(json!({"tos": tos(), "machine": "megast", "memory_kib": 4096}));
     assert_eq!(server.call("stop", json!({})).unwrap()["ended"], "quit");
 
+    // With no display at all, the mouse has the virtual one that the documents name.
+    let mut command = Command::new("xvfb-run");
+    command
+        .args(["-a", env!("CARGO_BIN_EXE_hatarigato")])
+        .envs(nowhere);
+    let mut server = Server::start_by(command);
+    server.handshake();
+    server.call("start", json!({"tos": tos()})).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    // Where EmuTOS keeps its pointer is another test's: the machine is told, or it is an error.
+    server
+        .call("move_mouse", json!({"x": 20, "y": 10}))
+        .unwrap();
+    server
+        .call("mouse_button", json!({"button": "left", "action": "click"}))
+        .unwrap();
+    server.call("stop", json!({})).unwrap();
+
+    // Ended by a signal, it leaves no display when `bash` runs it, as the README says.
+    let mut command = Command::new("bash");
+    command
+        .args(["/usr/bin/xvfb-run", "-a", env!("CARGO_BIN_EXE_hatarigato")])
+        .envs(nowhere);
+    let mut server = Server::start_by(command);
+    server.handshake();
+    let script = server.child.id();
+    let started = children(script);
+    assert_eq!(started.len(), 2, "the display and the server");
+    // SAFETY: the script is not reaped yet, so its pid is still its own.
+    unsafe { libc::kill(script as i32, libc::SIGTERM) };
+    server.close_stdin();
+    for pid in started {
+        assert!(gone(pid), "a display or a server is left");
+    }
+
     // A display that cannot be opened is a refusal, and not a hidden window.
     let mut server = Server::start_with(&[("DISPLAY", ":7777"), ("WAYLAND_DISPLAY", "")]);
     server.handshake();
