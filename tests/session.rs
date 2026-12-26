@@ -2882,6 +2882,9 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     let mut burst = common::floppy::packed(&disk)[..10].to_vec();
     burst.extend([0xff, 0xfc]);
     burst.extend([0xe5, 0, 0xff, 0xff].repeat(0x3fff));
+    // A program of more bytes than its clusters have.
+    let mut short = disk.clone();
+    short[7 * 512 + 4 * 32 + 29] = 8;
     let stx = common::floppy::tracks(&disk);
     // The third track is the first that says where its sectors are, and the third of them has
     // the end of the folder.
@@ -2900,6 +2903,10 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
         ("disk.stx", stx.clone()),
         ("other.stx", other),
         ("twice.stx", twice),
+        // The first has the program itself, and the second is of its cluster, after its end.
+        ("holed.stx", changed(sector(0) + 14, 0x08)),
+        ("beside.stx", changed(sector(1) + 14, 0x08)),
+        ("short.st", short),
         ("wrong.stx", changed(sector(2) + 14, 0x08)),
         ("absent.stx", changed(sector(2) + 14, 0x10)),
         ("fuzzy.stx", changed(sector(2) + 14, 0x80)),
@@ -2978,6 +2985,15 @@ fn a_program_that_is_not_on_the_floppy_is_refused() {
     }
     start(Some("said.st"), r"A:\GAMES\PLAY.TOS").unwrap();
     start(Some("other.stx"), r"A:\GAMES\PLAY.TOS").unwrap();
+    start(Some("beside.stx"), r"A:\GAMES\PLAY.TOS").unwrap();
+    start(Some("holed.stx"), r"A:\PROG.PRG").unwrap();
+    for (floppy, program) in [
+        ("holed.stx", r"A:\GAMES\PLAY.TOS"),
+        ("short.st", r"A:\PROG.PRG"),
+    ] {
+        let refused = start(Some(floppy), program).unwrap_err();
+        assert!(refused.contains("cannot be read"), "{floppy}: {refused}");
+    }
     // A folder that is not read whole does not say what is not in it.
     for floppy in [
         "round.st",

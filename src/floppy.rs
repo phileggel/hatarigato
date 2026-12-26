@@ -65,7 +65,7 @@ fn names(path: &str) -> Option<Vec<[u8; 11]>> {
     names.collect()
 }
 
-/// Whether a file is there and holds something. None when the image cannot be read.
+/// Whether a file is there and holds something. None when the image, or the file, cannot be read.
 fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
     let unpacked;
     let mut unread = Vec::new();
@@ -109,18 +109,21 @@ fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
         let Some(entry) = held.find(sought) else {
             return Some(false);
         };
-        if last {
-            return Some(entry[28..32] != [0; 4]);
+        // The size of a folder is not told: it goes on to its last cluster.
+        let size = if last { long(entry, 28)? } else { usize::MAX };
+        if size == 0 {
+            return Some(false);
         }
-        let mut next = usize::from(u16::from_le_bytes([entry[26], entry[27]]));
+        let mut next = usize::from(little(entry, 26)?);
         folder = Vec::new();
         // The last cluster is followed by a mark. A chain that is damaged can turn round.
-        while next < 0xff8 {
+        while next < 0xff8 && folder.len() < size {
             if !(2..0xff0).contains(&next) || folder.len() > image.len() {
                 return None;
             }
-            let size = cluster * SECTOR;
-            folder.extend(sub(image, data + (next - 2) * size, size)?);
+            let whole = cluster * SECTOR;
+            let held = whole.min(size - folder.len());
+            folder.extend(sub(image, data + (next - 2) * whole, held)?);
             // Twelve bits each: two of them in three bytes.
             let pair = word(reserved * SECTOR + next * 3 / 2)?;
             next = if next % 2 == 1 {
@@ -128,6 +131,9 @@ fn find(image: &[u8], names: &[[u8; 11]]) -> Option<bool> {
             } else {
                 pair & 0xfff
             };
+        }
+        if last {
+            return (folder.len() == size).then_some(true);
         }
     }
     None
