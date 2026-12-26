@@ -1288,9 +1288,9 @@ impl Hatarigato {
     /// it uses the floppy drive, whose timing Hatari varies.
     ///
     /// With a hard drive, the names and the bytes of its files must be those of when it was saved:
-    /// a state from before the machine wrote to it is refused. A program that was reading the list of a folder finds its end
-    /// there once a state is loaded: Hatari keeps no such list in a state. A new session, started with the same
-    /// folder, has the files as they are there.
+    /// a state from before the machine wrote to it is refused. A program that was reading the list
+    /// of a folder finds its end there once a state is loaded: Hatari keeps no such list in a
+    /// state. A new session, started with the same folder, has the files as they are there.
     #[tool]
     async fn load_state(
         &self,
@@ -1313,9 +1313,10 @@ impl Hatarigato {
     /// `load_state` takes.
     ///
     /// The answer says what was checked against the session, which settings the state changed, and
-    /// what cannot be known. A file that is no state of this version of Hatari is refused, and so is
-    /// one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge or an
-    /// extended VDI resolution: the session is then as it was. Its floppies are the copies that it holds: the image files are not changed.
+    /// what cannot be known. A file that is no state of this version of Hatari is refused, and so
+    /// is one of another machine, memory size, processor or ROM, or with a hard drive, a cartridge
+    /// or an extended VDI resolution: the session is then as it was. Its floppies are the copies
+    /// that it holds: the image files are not changed.
     #[tool]
     async fn import_state(
         &self,
