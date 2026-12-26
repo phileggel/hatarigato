@@ -76,12 +76,16 @@ nothing.
 folder that holds only folders named by a letter, from C on, is as many drives. The machine works
 on a copy, of 512 MiB at most: what it writes is lost when the session ends, and the folder that
 was given never changes. A folder that cannot be copied whole is refused before the machine
-starts.
+starts, and so is one where two names are the same once cut to the 8 and 3 characters of the ST.
+A ROM older than TOS 1.04 is refused too: Hatari's folders do not work well with it.
 
 A state keeps a sum of the files of the drive, and not the files. `load_state` refuses a state when
 the files are no longer those that it was saved with: when the machine has written to the drive
-since, or, in another session, when the folder is not what it was. Both are
-refused while the machine has a file of the drive open to write.
+since, or, in another session, when the folder is not what it was. `save_state` is refused
+while the machine has a file open that it deleted or renamed since.
+
+One thing is not brought back: a program that was reading the list of a folder, between `Fsfirst`
+and `Fsnext`, finds the list at its end once the state is loaded. Hatari does not keep it.
 
 `import_state` takes no state with a hard drive.
 

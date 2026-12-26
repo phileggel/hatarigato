@@ -1303,16 +1303,11 @@ fn a_folder_is_a_hard_drive_and_never_changes() {
 
     let mut server = start(r"C:\NEW.PRG", Some(&floppy));
     says(&mut server, "2222");
-    let refused = server
-        .call("save_state", json!({"file": path("open")}))
-        .unwrap_err();
-    assert!(
-        refused.contains("open to write") && refused.contains("NEW.TXT"),
-        "{refused}"
-    );
-    assert!(!path("open").exists());
-    let refused = server.call("load_state", kept.clone()).unwrap_err();
-    assert!(refused.contains("open to write"), "{refused}");
+    // The file that it has open keeps its bytes, and is still written to and closed.
+    let open = json!({"file": path("open")});
+    server.call("save_state", open.clone()).unwrap();
+    server.call("load_state", open.clone()).unwrap();
+    server.call("load_state", open).unwrap();
     let goes_on = json!({"address": "0x60002", "bytes": "0001"});
     server.call("write_memory", goes_on).unwrap();
     says(&mut server, "3333");
@@ -1347,6 +1342,20 @@ fn a_folder_is_a_hard_drive_and_never_changes() {
     let done = server.call("script", json!({"script": opens})).unwrap();
     let handle = done["returned"].as_u64().unwrap();
     assert!((1..0x8000).contains(&handle), "{handle:x}");
+    // It is open to read: kept, unless its name is gone, by Fdelete.
+    let reads = json!({"file": path("reads")});
+    server.call("save_state", reads.clone()).unwrap();
+    server.call("load_state", reads).unwrap();
+    let deletes = r#"local at = registers().pc
+        write_memory(at, "\x48\x79\x00\x06\x01\x00\x3f\x3c\x00\x41\x4e\x41\x60\xfe")
+        assert(run_until("pc = $" .. string.format("%x", at + 12), 100))
+        return registers().d0"#;
+    let done = server.call("script", json!({"script": deletes})).unwrap();
+    assert_eq!(done["returned"], 0);
+    let refused = server
+        .call("save_state", json!({"file": path("gone")}))
+        .unwrap_err();
+    assert!(refused.contains("deleted or renamed"), "{refused}");
     server.call("stop", json!({})).unwrap();
 
     let mut server = started(json!({"tos": tos(), "window": false}));

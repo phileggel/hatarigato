@@ -3535,6 +3535,15 @@ fn a_hard_drive_that_cannot_be_copied_whole_is_refused() {
     let refused = start(&folder, None).unwrap_err();
     assert!(refused.contains("LOST"), "{refused}");
     fs::remove_file(folder.join("LOST")).unwrap();
+    fs::write(folder.join("PROG.PRG"), "another").unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    assert!(refused.contains("have the same name"), "{refused}");
+    fs::remove_file(folder.join("PROG.PRG")).unwrap();
+    fs::write(hatari.path("tos.img"), [0x60, 0x2e, 1, 2, 0, 0]).unwrap();
+    let refused = start(&folder, None).unwrap_err();
+    let why = "hard_drive: a folder works as one from TOS 1.04 on, and this ROM is 1.02";
+    assert_eq!(refused, why);
+    fs::write(hatari.path("tos.img"), "a rom").unwrap();
     let vast = fs::File::create(folder.join("VAST")).unwrap();
     vast.set_len((512 << 20) + 1).unwrap();
     let refused = start(&folder, None).unwrap_err();

@@ -48,7 +48,8 @@ struct StartRequest {
     floppy: Option<PathBuf>,
     /// Path of a folder that the machine has as its hard drive, C. The machine works on a copy: the
     /// folder is never changed. With a floppy too, the machine starts from the floppy. One that
-    /// holds only folders named by a letter from C on is as many drives. At most 512 MiB.
+    /// holds only folders named by a letter from C on is as many drives. At most 512 MiB, and
+    /// a ROM of TOS 1.04 or later. Two files whose names are one in 8 and 3 characters are refused.
     hard_drive: Option<PathBuf>,
     /// Path of a program on that floppy or that hard drive, such as `A:\FOLDER\NAME.PRG` or
     /// `C:\NAME.PRG`: the desktop runs it once the machine has started, with no key and no click.
@@ -1263,7 +1264,8 @@ impl Hatarigato {
     /// Save the whole state of the frozen machine, its floppy included, to a new file. One
     /// that is already there is refused. The machine is then one instruction further, which is
     /// where `load_state` brings it back. Of a hard drive, it keeps a sum of the files and not the
-    /// files; it is refused while the machine has one of them open to write.
+    /// files; it is refused while the machine has one of them open that it deleted or
+    /// renamed since.
     #[tool]
     async fn save_state(
         &self,
@@ -1286,8 +1288,8 @@ impl Hatarigato {
     /// it uses the floppy drive, whose timing Hatari varies.
     ///
     /// With a hard drive, the names and the bytes of its files must be those of when it was saved:
-    /// a state from before the machine wrote to it is refused, and so is any while the machine has
-    /// one of them open to write. A new session, started with the same
+    /// a state from before the machine wrote to it is refused. A program that was reading the list of a folder finds its end
+    /// there once a state is loaded: Hatari keeps no such list in a state. A new session, started with the same
     /// folder, has the files as they are there.
     #[tool]
     async fn load_state(

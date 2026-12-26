@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, path};
@@ -397,10 +398,24 @@ impl Hatari {
             .stdout(writer)
             .stderr(stderr)
             .kill_on_drop(true);
+        if let Some(&[major @ ..=1, minor]) = image.get(2..4)
+            && (major, minor) < (1, 4)
+        {
+            let rom = format!("from TOS 1.04 on, and this ROM is {major}.{minor:02x}");
+            // Hatari only warns of it, and starts nothing.
+            if settings.program.is_some() {
+                return Err(format!("program: Hatari starts one by itself {rom}"));
+            }
+            // Its manual says that it does not work well, and Hatari says nothing.
+            if settings.hard_drive.is_some() {
+                return Err(format!("hard_drive: a folder works as one {rom}"));
+            }
+        }
         let mut drive = None;
         if let Some(from) = &settings.hard_drive {
             let copy = folder.path().join("drive");
-            drive::copied(from, &copy)?;
+            let (from, to) = (from.clone(), copy.clone());
+            aside(move |stop| drive::copied(&from, &to, stop)).await?;
             // As the kernel names it, and so as it is found again among the open files.
             let copy = fs::canonicalize(copy).map_err(|why| format!("the hard drive: {why}"))?;
             command.arg("--harddrive").arg(&copy);
@@ -414,16 +429,7 @@ impl Hatari {
             floppy = Some(copy);
         }
         if let Some(program) = &settings.program {
-            // Hatari only warns of it, and starts nothing.
-            if let Some(&[major @ ..=1, minor]) = image.get(2..4)
-                && (major, minor) < (1, 4)
-            {
-                return Err(format!(
-                    "program: Hatari starts one by itself from TOS 1.04 on, \
-                     and this ROM is {major}.{minor:02x}"
-                ));
-            }
-            // Nor does the machine say anything of a program that is not there.
+            // Neither Hatari nor the machine says anything of a program that is not there.
             let on_floppy = floppy::startable(program)?.0 == 'A';
             let program = match (&floppy, &drive) {
                 (Some(floppy), _) if on_floppy => {
@@ -1813,7 +1819,6 @@ impl Hatari {
     /// then one instruction further, as it is after a load: from there on, both are the same.
     pub async fn save_state(&mut self, to: &Path) -> Result<(), String> {
         free(to)?;
-        self.settled()?;
         let file = self.cleared("save")?;
         let told = self.ask("statesave save").await?;
         if !told.contains("Memory state file saved:") {
@@ -1823,31 +1828,32 @@ impl Hatari {
             None => fs::read(&file)
                 .map_err(|why| why.to_string())
                 .and_then(|state| marked(state, &self.kind, self.held, &self.tos)),
-            Some(drive) => unpacked(&file).and_then(|mut state| {
-                drive::unnamed(&mut state, drive)?;
-                let kind = format!("{}{DRIVE}{:08x}", self.kind, drive::sum(drive)?);
-                marked(packed(&state)?, &kind, self.held, &self.tos)
-            }),
+            Some(drive) => {
+                let process = self.child.id().ok_or("Hatari is gone")?;
+                let open = drive::open(process, drive).map_err(|why| {
+                    format!("which files the machine has open is not known: {why}")
+                })?;
+                let folder = drive.clone();
+                let sum = aside(move |stop| drive::sum(&folder, stop)).await?;
+                unpacked(&file).and_then(|mut state| {
+                    // Hatari opens it again by the name it had, which is another file or none.
+                    for file in open {
+                        if !drive::kept_open(&mut state, &file) {
+                            return Err(format!(
+                                "the machine has a file open that was deleted or renamed since: {}",
+                                file.strip_prefix(drive).unwrap_or(&file).display()
+                            ));
+                        }
+                    }
+                    drive::unnamed(&mut state, drive)?;
+                    let kind = format!("{}{DRIVE}{sum:08x}", self.kind);
+                    marked(packed(&state)?, &kind, self.held, &self.tos)
+                })
+            }
         }
         .map_err(|why| format!("Hatari did not save the state: {why}"))?;
         keep(to, &state)?;
         self.ask("s").await.map(drop)
-    }
-
-    /// Refuse a machine that has a file of its hard drive open to write. What it has written can
-    /// be still to go to the folder, and goes there when Hatari loads a state; and Hatari empties
-    /// some files as it opens them again.
-    fn settled(&self) -> Result<(), String> {
-        if let (Some(drive), Some(process)) = (&self.drive, self.child.id())
-            && let Some(file) = drive::written(process, drive)
-        {
-            return Err(format!(
-                "the machine has a file of its hard drive open to write, whose content is not \
-                 settled: {}",
-                file.display()
-            ));
-        }
-        Ok(())
     }
 
     /// Bring back a state that `save_state` wrote, on the same machine.
@@ -1879,8 +1885,9 @@ impl Hatari {
         match (&self.drive, sum_then) {
             (None, None) => {}
             (Some(drive), Some(then)) => {
-                self.settled()?;
-                if format!("{:08x}", drive::sum(drive)?) != then {
+                let folder = drive.clone();
+                let sum = aside(move |stop| drive::sum(&folder, stop)).await?;
+                if format!("{sum:08x}") != then {
                     let why = "the files of the hard drive are no longer those it was saved with";
                     return Err(refused(&why));
                 }
@@ -2605,6 +2612,22 @@ fn kind(state: &[u8]) -> Result<(String, u8, PathBuf), String> {
         None => (&*kind, 0),
     };
     Ok((kind.into(), held, tos))
+}
+
+/// Do a work on files while the server still hears its client. Dropped, it has the work stop.
+async fn aside<T: Send + 'static>(
+    work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = Stop(Arc::default());
+    let told = stop.0.clone();
+    let done = tokio::task::spawn_blocking(move || work(&told)).await;
+    done.map_err(|why| why.to_string())?
 }
 
 /// A state as Hatari writes it, a gzip file.
