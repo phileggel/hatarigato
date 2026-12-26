@@ -6,7 +6,8 @@ What each tool does, how a script is run without an agent, and what an answer is
 ## Tools
 
 The machine is running or frozen. It is frozen to be read, changed or run for a counted
-time, and running to be given a key or the mouse.
+time. A key or the mouse is given to a frozen machine, which has it at an exact frame, or to a
+running one.
 
 ### Session
 
@@ -27,7 +28,7 @@ time, and running to be given a key or the mouse.
 | `read_memory`, `write_memory` | read the RAM or the ROM, to the answer or to a file; write the RAM |
 | `registers`, `write_registers` | read the registers of the processor; write some of them |
 | `hardware` | read how the video, the palette, the interrupts and the timers are set (ST and Mega ST) |
-| `press_key` | press a key |
+| `press_key` | press a key, for a number of frames |
 | `move_mouse` | move the mouse by so many pixels |
 | `point_mouse` | bring a program's pointer to a position, read where the program keeps it |
 | `mouse_button` | click, double click, press or release a button |
@@ -63,8 +64,9 @@ A Lua script given to `script` can be kept and run again. From the same saved st
 proves what the machine does from there, with that ROM image and that version of Hatari.
 From a new boot it proves less: two boots do not run alike, so its result can differ. The
 same holds from a saved state while the machine uses the floppy drive, and for a script that
-uses the keys or the mouse: they reach the running machine at a moment that the clock of the
-computer sets. The state is a file beside the script: without it, the script alone replays
+gives a key or the mouse to a running machine, which has it at a moment that the clock of the
+computer sets. Given to a frozen machine, they are [the same each
+time](lua.md#to-get-the-same-result-again). The state is a file beside the script: without it, the script alone replays
 nothing.
 
 ## Keep a script and run it

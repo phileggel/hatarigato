@@ -67,6 +67,10 @@ fn one_mib() -> u32 {
     1024
 }
 
+fn held_for() -> u16 {
+    hatari::HELD_FOR
+}
+
 fn shown() -> bool {
     true
 }
@@ -181,11 +185,19 @@ struct KeyRequest {
     /// The key's scancode on an ST, in hexadecimal, such as 0x39 for the space bar, 0x1c for
     /// Return, 0x01 for Escape or 0x3b for F1.
     scancode: String,
+    /// How many frames to hold it for, 500 at most. Default: 5.
+    #[serde(default = "held_for")]
+    frames: u16,
 }
 
 #[derive(Serialize, JsonSchema)]
 struct Pressed {
     scancode: String,
+    frames: u16,
+    /// How many frames a frozen machine made for it.
+    #[schemars(with = "u64", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    made: Option<u64>,
     state: State,
 }
 
@@ -370,6 +382,9 @@ struct Calls {
 /// The longest move of the mouse, in pixels: two seconds of it.
 const FAR: i32 = 3200;
 
+/// The most frames that a key is held for: the call is not cancelled meanwhile.
+const LONG: u16 = 500;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MoveRequest {
@@ -396,6 +411,10 @@ struct PointRequest {
 struct Moved {
     x: i32,
     y: i32,
+    /// How many frames a frozen machine made for it.
+    #[schemars(with = "u64", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    made: Option<u64>,
     state: State,
 }
 
@@ -428,6 +447,10 @@ struct ButtonRequest {
 struct Pushed {
     button: Button,
     action: Action,
+    /// How many frames a frozen machine made for it.
+    #[schemars(with = "u64", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    made: Option<u64>,
     state: State,
 }
 
@@ -476,6 +499,16 @@ enum State {
 #[derive(Serialize, JsonSchema)]
 struct Now {
     state: State,
+}
+
+impl State {
+    /// The state of the machine of a session that is up.
+    fn of(session: &Option<Hatari>) -> State {
+        match session {
+            Some(hatari) if hatari.frozen => State::Frozen,
+            _ => State::Running,
+        }
+    }
 }
 
 /// Refuse unless a session is up.
@@ -529,9 +562,25 @@ async fn run_until(
     }
 }
 
-async fn press_key(hatari: &mut Hatari, scancode: &str) -> Result<u8, String> {
+/// Do something with the keys or the mouse, and say how many frames a frozen machine made for it.
+async fn played<T>(
+    hatari: &mut Hatari,
+    done: impl AsyncFnOnce(&mut Hatari) -> Result<T, String>,
+) -> Result<(T, Option<u64>), String> {
+    if !hatari.frozen {
+        return Ok((done(hatari).await?, None));
+    }
+    let from = hatari.frame().await?;
+    let done = done(hatari).await?;
+    Ok((done, Some(hatari.frame().await?.saturating_sub(from))))
+}
+
+async fn press_key(hatari: &mut Hatari, scancode: &str, frames: u16) -> Result<u8, String> {
     let scancode = key(scancode)?;
-    hatari.press_key(scancode).await?;
+    if !(1..=LONG).contains(&frames) {
+        return Err(format!("frames: a key is held for 1 to {LONG}"));
+    }
+    hatari.press_key(scancode, frames).await?;
     Ok(scancode)
 }
 
@@ -813,19 +862,32 @@ impl Hatarigato {
         }))
     }
 
-    /// Press a key of the running machine, hold it for five frames, and release it.
+    /// Press a key, hold it for so many frames, and release it. A running machine has it at a
+    /// moment that the clock of this computer sets, and for a few frames more.
+    ///
+    /// A frozen one has it exactly, and the same each time from the same saved state: pressed in
+    /// the frame that it goes on with, released so many `frames` later, and frozen again at the end
+    /// of that one. `made` says how many frames that was: `frames` + 1, or one or two more where
+    /// Hatari, which reads its input every 18.7 ms, does not in a frame: some at 60 and at 71 Hz,
+    /// and one that was frozen in its middle. For a later frame, `run_until` comes first.
     #[tool]
     async fn press_key(
         &self,
         Parameters(request): Parameters<KeyRequest>,
     ) -> Result<Json<Pressed>, String> {
         let mut session = self.session.lock().await;
-        expect(&mut session, false).await?;
-        let done = press_key(session.as_mut().unwrap(), &request.scancode).await;
-        let scancode = over(&mut session, done)?;
+        up(&mut session).await?;
+        let hatari = session.as_mut().unwrap();
+        let done = played(hatari, async |hatari| {
+            press_key(hatari, &request.scancode, request.frames).await
+        })
+        .await;
+        let (scancode, made) = over(&mut session, done)?;
         Ok(Json(Pressed {
             scancode: format!("{scancode:#04x}"),
-            state: State::Running,
+            frames: request.frames,
+            made,
+            state: State::of(&session),
         }))
     }
 
@@ -984,65 +1046,84 @@ impl Hatarigato {
         }))
     }
 
-    /// Move the mouse of the running machine by so many pixels, smoothly, and check that the
-    /// machine was told of all of it. Each program makes its own position of it: to go to a
-    /// position, use `point_mouse`. The session needs its window.
+    /// Move the mouse by so many pixels, smoothly, and check that the machine was told of all of
+    /// it. Each program makes its own position of it: to go to a position, use `point_mouse`. The
+    /// session needs its window.
+    ///
+    /// A frozen machine makes a frame for each step, of 32 pixels at most, and is frozen again once
+    /// it was told of all: the same each time from the same state. `made` says how many frames.
     #[tool]
     async fn move_mouse(
         &self,
         Parameters(request): Parameters<MoveRequest>,
     ) -> Result<Json<Moved>, String> {
         let mut session = self.session.lock().await;
-        expect(&mut session, false).await?;
+        up(&mut session).await?;
         let (x, y) = (request.x, request.y);
-        let done = move_mouse(session.as_mut().unwrap(), x, y).await;
-        over(&mut session, done)?;
+        let hatari = session.as_mut().unwrap();
+        let done = played(hatari, async |hatari| move_mouse(hatari, x, y).await).await;
+        let ((), made) = over(&mut session, done)?;
         Ok(Json(Moved {
             x,
             y,
-            state: State::Running,
+            made,
+            state: State::of(&session),
         }))
     }
 
-    /// Move the mouse of the running machine until the program has its pointer at a position,
-    /// read where the program keeps it. An error when it does not get there. The session needs
-    /// its window.
+    /// Move the mouse until the program has its pointer at a position, read where the program
+    /// keeps it. An error when it does not get there. The session needs its window. A frozen
+    /// machine makes the frames that it takes, as `made` says, and is frozen again: the same each
+    /// time from the same state.
     #[tool]
     async fn point_mouse(
         &self,
         Parameters(request): Parameters<PointRequest>,
     ) -> Result<Json<Moved>, String> {
         let mut session = self.session.lock().await;
-        expect(&mut session, false).await?;
+        up(&mut session).await?;
         let kept = [address(&request.x_address)?, address(&request.y_address)?];
         let (x, y) = (request.x, request.y);
-        let done = session.as_mut().unwrap().point_mouse((x, y), kept).await;
-        over(&mut session, done)?;
+        let hatari = session.as_mut().unwrap();
+        let done = played(hatari, async |hatari| {
+            hatari.point_mouse((x, y), kept).await
+        })
+        .await;
+        let ((), made) = over(&mut session, done)?;
         Ok(Json(Moved {
             x,
             y,
-            state: State::Running,
+            made,
+            state: State::of(&session),
         }))
     }
 
-    /// Click a button of the running machine's mouse, or press it and leave it down for a drag,
+    /// Click a button of the mouse, or press it and leave it down for a drag,
     /// or release it, and check that the machine was told. The session needs its window. To
     /// double click, as to open an icon, `double` clicks the left button twice in the time that
     /// the desktop gives for it: two calls of `click` are often too far apart.
+    ///
+    /// A frozen machine has the button in the frame that it goes on with, and is frozen again: the
+    /// same each time from the same state. `made` says how many frames it made: 3 for `press` and
+    /// `release`, 11 for `click` and 25 for `double`, or a few more, as for `press_key`.
     #[tool]
     async fn mouse_button(
         &self,
         Parameters(request): Parameters<ButtonRequest>,
     ) -> Result<Json<Pushed>, String> {
         let mut session = self.session.lock().await;
-        expect(&mut session, false).await?;
+        up(&mut session).await?;
         let hatari = session.as_mut().unwrap();
-        let done = mouse_button(hatari, &request.button, &request.action).await;
-        over(&mut session, done)?;
+        let done = played(hatari, async |hatari| {
+            mouse_button(hatari, &request.button, &request.action).await
+        })
+        .await;
+        let ((), made) = over(&mut session, done)?;
         Ok(Json(Pushed {
             button: request.button,
             action: request.action,
-            state: State::Running,
+            made,
+            state: State::of(&session),
         }))
     }
 
@@ -1060,14 +1141,9 @@ impl Hatarigato {
         let hatari = session.as_mut().unwrap();
         let done = insert_floppy(hatari, &request.file, &context.ct).await;
         over(&mut session, done)?;
-        let frozen = session.as_ref().unwrap().frozen;
         Ok(Json(Kept {
             file: request.file,
-            state: if frozen {
-                State::Frozen
-            } else {
-                State::Running
-            },
+            state: State::of(&session),
         }))
     }
 
@@ -1083,8 +1159,8 @@ impl Hatarigato {
     /// each value by its address, and `run_until` returns whether the condition was met.
     /// `run_until(frames)` has no condition.
     ///
-    /// It has these too, which take what the tools take, in this order: `press_key(scancode)`,
-    /// `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
+    /// It has these too, which take what the tools take, in this order: `press_key(scancode,
+    /// frames)`, where `frames` can be left out, `move_mouse(x, y)`, `point_mouse(x, y, x_address, y_address)`, `mouse_button(button,
     /// action)`, `fast_forward(on)`, `insert_floppy(file)`, `save_state(file)`,
     /// `load_state(file)`, `capture(file)`, `capture_frames(folder, frames)`, which returns the
     /// list of the pictures, each with `file`, `first` and `frames`, `capture_sound(file,
@@ -1094,10 +1170,11 @@ impl Hatarigato {
     /// `capture_calls(file, frames)`, which returns how many starts, and `capture_changes(file,
     /// address, size, frames)`, which returns how many changes. A script reaches no other file.
     ///
-    /// The keys and the mouse reach the running machine at a moment that the clock of this
-    /// computer sets: a script that uses them may not give the same result each time, even from
-    /// the same saved state. Nor may one whose program uses the floppy drive, whose timing Hatari
-    /// varies.
+    /// From the same saved state, a script gives the same result each time, with keys and mouse
+    /// too when they are given to the frozen machine: each of these functions then returns how many
+    /// frames it made. Two things may still differ: what is given to
+    /// the running machine, which has it at a moment that the clock of this computer sets, and a
+    /// program that uses the floppy drive, whose timing Hatari varies.
     ///
     /// It has the `string`, `table` and `math` libraries, without `math.random`, and no `print`,
     /// `pcall` or `setmetatable`. The first call that is refused ends it. One that takes too

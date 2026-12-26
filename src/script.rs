@@ -24,7 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::hatari::{Hatari, readable};
+use crate::hatari::{HELD_FOR, Hatari, readable};
 use crate::{
     Action, Button, bytes, capture_calls, capture_changes, capture_code, capture_frames,
     capture_sound, expect, hex, insert_floppy, mouse_button, move_mouse, over, press_key,
@@ -41,6 +41,9 @@ const MEMORY: usize = 64 << 20;
 const ANSWER: usize = 1 << 20;
 const CALLS: u32 = 10_000;
 const FRAMES: u64 = 65_535;
+
+/// The most frames that one call of the mouse lets a frozen machine make.
+const PLAYED: u64 = 600;
 
 /// Where the integers of Lua end.
 const INTEGERS: f64 = 9_223_372_036_854_775_808.0;
@@ -65,7 +68,7 @@ enum Said {
     RunUntil(Option<String>, u16),
     ReadMemory(u32, usize),
     WriteMemory(u32, String),
-    PressKey(u32),
+    PressKey(u32, u16),
     MoveMouse(i32, i32),
     PointMouse(i32, i32, u32, u32),
     MouseButton(Button, Action),
@@ -208,17 +211,17 @@ async fn call_on(
 ) -> Result<Value, String> {
     match call {
         Said::InsertFloppy(_) | Said::FastForward(_) => up(session).await?,
-        Said::Freeze
-        | Said::PressKey(_)
-        | Said::MoveMouse(..)
-        | Said::PointMouse(..)
-        | Said::MouseButton(..) => expect(session, false).await?,
+        Said::PressKey(..) | Said::MoveMouse(..) | Said::PointMouse(..) | Said::MouseButton(..) => {
+            up(session).await?
+        }
+        Said::Freeze => expect(session, false).await?,
         _ => expect(session, true).await?,
     }
-    if matches!(
+    let input = matches!(
         call,
-        Said::PressKey(_) | Said::MoveMouse(..) | Said::PointMouse(..) | Said::MouseButton(..)
-    ) {
+        Said::PressKey(..) | Said::MoveMouse(..) | Said::PointMouse(..) | Said::MouseButton(..)
+    );
+    if input {
         used.inputs += 1;
         if used.inputs > INPUTS {
             return Err(format!(
@@ -245,7 +248,10 @@ async fn call_on(
             ));
         }
     }
+    let frozen = session.as_ref().unwrap().frozen;
     let most = match &call {
+        Said::PressKey(_, frames) if frozen => u64::from(*frames) + 3,
+        Said::MoveMouse(..) | Said::PointMouse(..) | Said::MouseButton(..) if frozen => PLAYED,
         Said::RunUntil(_, most) => u64::from(*most),
         // They first go to the next frame.
         Said::CaptureFrames(_, most)
@@ -284,7 +290,10 @@ async fn call_on(
                 json!(hatari.write_memory(address, &held).await?)
             }
             // As the tool is given it, for the same refusal.
-            Said::PressKey(code) => json!(press_key(hatari, &format!("{code:#04x}")).await?),
+            Said::PressKey(code, frames) => {
+                let done = press_key(hatari, &format!("{code:#04x}"), frames).await;
+                json!(done.map(drop)?)
+            }
             Said::MoveMouse(x, y) => json!(move_mouse(hatari, x, y).await?),
             Said::PointMouse(x, y, x_at, y_at) => {
                 json!(hatari.point_mouse((x, y), [x_at, y_at]).await?)
@@ -321,7 +330,11 @@ async fn call_on(
             Said::Returned(_) | Said::Failed(_) => unreachable!("they end the script"),
         };
         if most > 0 {
-            used.frames += hatari.frame().await?.saturating_sub(from);
+            let made = hatari.frame().await?.saturating_sub(from);
+            used.frames += made;
+            if input {
+                return Ok(json!(made));
+            }
         }
         Ok(done)
     }
@@ -530,14 +543,14 @@ fn evaluate(text: &str, values: &[Value]) -> mlua::Result<Value> {
         Ok(values)
     })?;
 
-    give(&lua, "press_key", |_, code| {
-        ask(Said::PressKey(code)).map(drop)
+    give(&lua, "press_key", |_, (code, frames): (_, Option<u16>)| {
+        ask(Said::PressKey(code, frames.unwrap_or(HELD_FOR))).map(|made| made.as_u64())
     })?;
     give(&lua, "move_mouse", |_, (x, y)| {
-        ask(Said::MoveMouse(x, y)).map(drop)
+        ask(Said::MoveMouse(x, y)).map(|made| made.as_u64())
     })?;
     give(&lua, "point_mouse", |_, (x, y, x_at, y_at)| {
-        ask(Said::PointMouse(x, y, x_at, y_at)).map(drop)
+        ask(Said::PointMouse(x, y, x_at, y_at)).map(|made| made.as_u64())
     })?;
     give(
         &lua,
@@ -545,7 +558,7 @@ fn evaluate(text: &str, values: &[Value]) -> mlua::Result<Value> {
         |_, (button, action): (String, String)| {
             let button = serde_json::from_value(json!(button)).map_err(Error::runtime)?;
             let action = serde_json::from_value(json!(action)).map_err(Error::runtime)?;
-            ask(Said::MouseButton(button, action)).map(drop)
+            ask(Said::MouseButton(button, action)).map(|made| made.as_u64())
         },
     )?;
     give(&lua, "insert_floppy", |_, file| {

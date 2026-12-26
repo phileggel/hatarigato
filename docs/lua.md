@@ -66,10 +66,10 @@ A function that returns nothing gives no value here. An address is a number, suc
 | `registers()` | a table: `d0` to `d7`, `a0` to `a7`, `pc`, `sr` |
 | `write_registers(values)`, with a table such as `{d0 = 1, pc = 0x70000}`, once the code at `pc` is written | |
 | `hardware()` | a table: each value by its address |
-| `press_key(scancode)` | |
-| `move_mouse(x, y)` | |
-| `point_mouse(x, y, x_address, y_address)` | |
-| `mouse_button(button, action)`, with `"left"` or `"right"`, then `"click"`, `"double"`, `"press"` or `"release"` | |
+| `press_key(scancode, frames)`, held for 5 frames when `frames` is left out | on a frozen machine, how many frames it made |
+| `move_mouse(x, y)` | the same |
+| `point_mouse(x, y, x_address, y_address)` | the same |
+| `mouse_button(button, action)`, with `"left"` or `"right"`, then `"click"`, `"double"`, `"press"` or `"release"` | the same |
 | `insert_floppy(file)` | |
 | `save_state(file)`, `load_state(file)` | |
 | `capture(file)` | |
@@ -80,7 +80,8 @@ A function that returns nothing gives no value here. An address is a number, suc
 | `capture_calls(file, frames)` | how many starts were kept |
 | `capture_changes(file, address, size, frames)`, with a size of 1, 2 or 4 bytes | how many changes were kept |
 
-Each needs the machine frozen or running, as its tool does. `freeze()` is refused on a frozen
+Each needs the machine frozen or running, as its tool does. The keys and the mouse take both:
+see [below](#to-get-the-same-result-again). `freeze()` is refused on a frozen
 machine and `resume()` on a running one, and a script cannot ask which it is: say in a
 comment which one it is for.
 
@@ -113,7 +114,35 @@ releases the buttons it left down, and gives the machine back the speed there wa
 
 ## To get the same result again
 
-Start from a saved state: `load_state` first, then the rest. Two things can still differ
-from one run to the next: a script that uses the keys or the mouse, which reach the machine
-at a moment that the clock of the computer sets, and a program that uses the floppy drive,
-whose timing Hatari varies.
+Start from a saved state: `load_state` first, then the rest, and leave the machine frozen.
+`run_until` lets it run, and so do the keys and the mouse, which it then has at an exact frame:
+
+```lua
+-- 10 frames after the saved state, the space bar for 3 frames, then a click.
+local state = ...
+load_state(state)
+run_until(10)
+press_key(0x39, 3)
+mouse_button("left", "click")
+return registers()
+```
+
+A frozen machine has what it is given in the frame that it goes on with, and is frozen again
+some frames further. The call returns how many it made:
+
+| Call | Frames made |
+|---|---|
+| `press_key(scancode, frames)` | `frames` + 1: the release is in the last one |
+| `mouse_button` with `"press"` or `"release"` | 3 |
+| `mouse_button` with `"click"` | 11 |
+| `mouse_button` with `"double"` | 25 |
+| `move_mouse`, `point_mouse` | as many as the machine takes to be told of the move, or to follow it |
+
+Hatari reads its input every 18.7 ms of the machine. A frame at 50 Hz always has such a time. One
+in nine at 60 Hz has none, and more at 71 Hz, nor may a frame that was frozen in its middle: what
+is given is then for the frame after, and the call makes one more. It is the same one each time.
+
+Three things can still differ from one run to the next: a key or the mouse given to a running
+machine, which has it at a moment that the clock of the computer sets; someone who uses
+Hatari's window meanwhile; and a program that uses the floppy drive, whose timing Hatari
+varies.

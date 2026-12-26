@@ -107,6 +107,15 @@ impl Mouse {
         Ok(self.display.flush()?)
     }
 
+    /// Wait until the display has sent Hatari the events. The answer to a first question can leave
+    /// before them, and the second question is read only once they have left.
+    pub fn arrived(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        for _ in 0..2 {
+            self.display.get_input_focus()?.reply()?;
+        }
+        Ok(())
+    }
+
     /// Press or release a button, by its number on X.
     pub fn button(&self, number: u8, down: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         let event = ButtonPressEvent {

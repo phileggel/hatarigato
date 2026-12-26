@@ -522,6 +522,82 @@ fn a_script_plays_a_scenario_that_the_machine_receives() {
 }
 
 #[test]
+#[ignore = "needs a ROM image in $TOS and a display"]
+fn keys_and_mouse_given_to_a_frozen_machine_replay_the_same_on_a_busy_computer_too() {
+    let _alone = alone();
+    let held = tempfile::tempdir().unwrap();
+    let path = |name: &str| held.path().join(name).to_str().unwrap().to_owned();
+    let mut server = started(json!({"tos": tos()}));
+    std::thread::sleep(Duration::from_secs(2));
+    server.call("freeze", json!({})).unwrap();
+    let ready = format!(
+        r#"write_memory(0x60000, ("\x00"):rep(4)) write_memory(0x61000, ("\x00"):rep(256))
+        write_memory(0x70000, "{LISTENS}")
+        write_registers({{pc = 0x70000, sr = 0x2700}})
+        save_state("{}")"#,
+        path("a.sav")
+    );
+    server.call("script", json!({"script": ready})).unwrap();
+    let plays = r#"local state, picture = ...
+        load_state(state)
+        run_until(3)
+        press_key(0x39)
+        press_key(0x1e, 1)
+        point_mouse(100, 50, 0x60000, 0x60002)
+        mouse_button("left", "press")
+        run_until(4)
+        move_mouse(-40, 20)
+        mouse_button("left", "release")
+        mouse_button("right", "click")
+        mouse_button("left", "double")
+        capture(picture)
+        return {registers = registers(), told = {read_memory(0x61000, 256):byte(1, 256)},
+                x = string.unpack(">i2", read_memory(0x60000, 2)),
+                y = string.unpack(">i2", read_memory(0x60002, 2))}"#;
+    let mut first = None;
+    for run in 0..10 {
+        // Half of them while each processor has more to do than it can.
+        let busy: Vec<_> = (0..if run % 2 == 0 {
+            0
+        } else {
+            2 * std::thread::available_parallelism().unwrap().get()
+        })
+            .map(|_| {
+                let mut busy = std::process::Command::new("sh");
+                busy.args(["-c", "while :; do :; done"]).spawn().unwrap()
+            })
+            .collect();
+        let (picture, memory) = (path(&format!("{run}.png")), path(&format!("{run}.ram")));
+        let call = json!({"script": plays, "values": [path("a.sav"), picture]});
+        let done = server.call("script", call);
+        for mut one in busy {
+            one.kill().unwrap();
+            one.wait().unwrap();
+        }
+        let done = done.unwrap();
+        let all = json!({"address": "0x0", "length": 1 << 20, "file": memory});
+        server.call("read_memory", all).unwrap();
+        let seen = (done, fs::read(picture).unwrap(), fs::read(memory).unwrap());
+        let first = first.get_or_insert_with(|| seen.clone());
+        assert_eq!(seen.0, first.0, "run {run}");
+        assert!(seen.1 == first.1, "run {run}: another picture");
+        assert!(seen.2 == first.2, "run {run}: another memory");
+    }
+    let done = &first.unwrap().0["returned"];
+    assert_eq!((&done["x"], &done["y"]), (&json!(60), &json!(70)));
+    let told: Vec<u64> = serde_json::from_value(done["told"].clone()).unwrap();
+    assert_eq!(told[..4], [0x39, 0xb9, 0x1e, 0x9e]);
+    let mut heads: Vec<_> = told[4..].chunks(3).map(|packet| packet[0]).collect();
+    heads.retain(|head| *head >= 0xf8);
+    heads.dedup();
+    let (none, left, right) = (0xf8, 0xfa, 0xf9);
+    assert_eq!(
+        heads,
+        [none, left, none, right, none, left, none, left, none]
+    );
+}
+
+#[test]
 #[ignore = "needs a ROM image in $TOS"]
 fn the_code_that_ran_is_told_from_the_code_that_did_not() {
     let held = tempfile::tempdir().unwrap();
