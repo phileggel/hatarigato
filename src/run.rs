@@ -13,7 +13,8 @@ use crate::{StartRequest, script, started};
 /// The argument that makes this program run a script.
 pub const ARGUMENT: &str = "run";
 
-const USAGE: &str = "usage: hatarigato run --tos <file> [--floppy <file>] [--program <path>] \
+const USAGE: &str = "usage: hatarigato run --tos <file> [--floppy <file>] [--hard-drive <folder>] \
+                     [--program <path>] \
                      [--machine <name>] [--memory-kib <size>] [--window true|false] <script.lua> [<value>...]";
 
 /// Start the machine, run the script, write what it returns as one line of JSON, and stop the

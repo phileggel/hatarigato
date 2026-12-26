@@ -13,8 +13,24 @@ const PROGRAMS: [&[u8]; 4] = [b"PRG", b"APP", b"TOS", b"TTP"];
 /// The path of a program, as Hatari takes it, once it is found on the floppy.
 pub fn program(image: &[u8], path: &str) -> Result<String, String> {
     let refused = |why: &str| Err(format!("program: {path}: {why}"));
+    startable(path)?;
     let Some(names) = names(path) else {
         return refused(r"not a path of the floppy, such as A:\FOLDER\NAME.PRG");
+    };
+    match find(image, &names) {
+        Some(true) => Ok(path.to_ascii_uppercase()),
+        Some(false) => refused("not on the floppy"),
+        None => refused("the files of this kind of floppy image cannot be read, to look for it"),
+    }
+}
+
+/// The drive and the names, in capitals, of the path of a program that the desktop can start.
+pub fn startable(path: &str) -> Result<(char, Vec<String>), String> {
+    let refused = |why: &str| Err(format!("program: {path}: {why}"));
+    let capitals = path.to_ascii_uppercase();
+    let letter = capitals.chars().next().filter(char::is_ascii_uppercase);
+    let (Some(letter), Some(names)) = (letter, names(&capitals.replacen(|_| true, "A", 1))) else {
+        return refused(r"not a path of a drive, such as A:\FOLDER\NAME.PRG");
     };
     if !PROGRAMS.contains(&&names.last().unwrap()[8..]) {
         return refused("not a .PRG, .APP, .TOS or .TTP");
@@ -26,11 +42,8 @@ pub fn program(image: &[u8], path: &str) -> Result<String, String> {
     if path.len() > LONGEST {
         return refused("longer than the 123 characters that the desktop takes");
     }
-    match find(image, &names) {
-        Some(true) => Ok(path.to_ascii_uppercase()),
-        Some(false) => refused("not on the floppy"),
-        None => refused("the files of this kind of floppy image cannot be read, to look for it"),
-    }
+    let names = capitals.split('\\').skip(1).map(String::from);
+    Ok((letter, names.collect()))
 }
 
 /// The names of a path of drive A as its folders hold them: 8 and 3 characters, in capitals.

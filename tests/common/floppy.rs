@@ -1,10 +1,14 @@
 //! A floppy with two programs of our own, `\PROG.PRG` and `\GAMES\PLAY.TOS`. Each writes a word
 //! of its own at $60000, and then goes round for ever.
 
-fn program(word: u16) -> Vec<u8> {
-    // move.w #word,$60000 and bra.s to itself, after the header of a program.
+pub fn program(word: u16) -> Vec<u8> {
+    // move.w #word,$60000 and bra.s to itself.
     let [high, low] = word.to_be_bytes();
-    let code = [0x33, 0xfc, high, low, 0, 6, 0, 0, 0x60, 0xfe];
+    headed(&[0x33, 0xfc, high, low, 0, 6, 0, 0, 0x60, 0xfe])
+}
+
+/// This code after the header of a program.
+pub fn headed(code: &[u8]) -> Vec<u8> {
     let mut held = vec![0x60, 0x1a, 0, 0, 0, code.len() as u8];
     held.resize(26, 0);
     held.extend([0, 1]);

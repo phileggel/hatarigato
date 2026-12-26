@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, path};
 
-use flate2::Crc;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::{Compression, Crc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -28,6 +29,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::drive;
 use crate::floppy;
 use crate::mouse::Mouse;
 use crate::screen;
@@ -79,6 +81,9 @@ const RESET: &str = "ym reset";
 /// What it writes when it takes a floppy image.
 const INSERTED: &str = "Inserted disk '";
 
+/// What it writes when it takes a folder as a hard drive.
+const MOUNTED: &str = "GEMDOS HDD emulation, ";
+
 const NOT_TAKEN: &str = "Hatari did not take the floppy image";
 
 /// How many frames a drive has to answer: a disk turns five times a second, and the
@@ -97,6 +102,9 @@ const FRAME: Duration = Duration::from_millis(20);
 const MOUSE: &str = "ikbd_acia";
 
 const UNTOLD: &str = "the machine was told nothing: its program may read the mouse in another way";
+
+/// What the mark of a state has before the sum of the files of its hard drive.
+const DRIVE: &str = ", hard drive ";
 
 /// What the mark of a state has before the buttons that are down in it.
 const BUTTONS: &str = ", buttons ";
@@ -165,7 +173,9 @@ pub struct Picture {
 pub struct Settings {
     pub tos: PathBuf,
     pub floppy: Option<PathBuf>,
-    /// Path of a program on the floppy, that starts by itself.
+    /// The folder that is its hard drive.
+    pub hard_drive: Option<PathBuf>,
+    /// Path of a program on the floppy or on the hard drive, that starts by itself.
     pub program: Option<String>,
     pub machine: Machine,
     pub memory_kib: u32,
@@ -293,6 +303,8 @@ pub struct Hatari {
     collected: JoinHandle<()>,
     fifo: PathBuf,
     folder: TempDir,
+    /// The copy of the folder that is its hard drive.
+    drive: Option<PathBuf>,
     pub version: String,
     machine: Machine,
     /// What a state must have been saved on to be loaded here.
@@ -385,25 +397,46 @@ impl Hatari {
             .stdout(writer)
             .stderr(stderr)
             .kill_on_drop(true);
-        if let Some(floppy) = &settings.floppy {
-            let floppy = copied(floppy, &folder.path().join("floppy"))?;
-            if let Some(program) = &settings.program {
-                // Hatari only warns of it, and starts nothing.
-                if let Some(&[major @ ..=1, minor]) = image.get(2..4)
-                    && (major, minor) < (1, 4)
-                {
-                    return Err(format!(
-                        "program: Hatari starts one by itself from TOS 1.04 on, \
-                         and this ROM is {major}.{minor:02x}"
-                    ));
-                }
-                // Nor does the machine say anything of a program that is not there.
-                let held = fs::read(&floppy).map_err(|why| format!("the floppy: {why}"))?;
-                command.args(["--auto", &floppy::program(&held, program)?]);
+        let mut drive = None;
+        if let Some(from) = &settings.hard_drive {
+            let copy = folder.path().join("drive");
+            drive::copied(from, &copy)?;
+            // As the kernel names it, and so as it is found again among the open files.
+            let copy = fs::canonicalize(copy).map_err(|why| format!("the hard drive: {why}"))?;
+            command.arg("--harddrive").arg(&copy);
+            drive = Some(copy);
+        }
+        // After the hard drive: Hatari has the machine start from the last one it is given.
+        let mut floppy = None;
+        if let Some(from) = &settings.floppy {
+            let copy = copied(from, &folder.path().join("floppy"))?;
+            command.arg("--disk-a").arg(&copy);
+            floppy = Some(copy);
+        }
+        if let Some(program) = &settings.program {
+            // Hatari only warns of it, and starts nothing.
+            if let Some(&[major @ ..=1, minor]) = image.get(2..4)
+                && (major, minor) < (1, 4)
+            {
+                return Err(format!(
+                    "program: Hatari starts one by itself from TOS 1.04 on, \
+                     and this ROM is {major}.{minor:02x}"
+                ));
             }
-            command.arg("--disk-a").arg(floppy);
-        } else if settings.program.is_some() {
-            return Err("program: there is no floppy to start it from".into());
+            // Nor does the machine say anything of a program that is not there.
+            let on_floppy = floppy::startable(program)?.0 == 'A';
+            let program = match (&floppy, &drive) {
+                (Some(floppy), _) if on_floppy => {
+                    let held = fs::read(floppy).map_err(|why| format!("the floppy: {why}"))?;
+                    floppy::program(&held, program)?
+                }
+                (_, Some(drive)) if !on_floppy => drive::program(drive, program)?,
+                _ if on_floppy => {
+                    return Err("program: there is no floppy to start it from".into());
+                }
+                _ => return Err("program: there is no hard drive to start it from".into()),
+            };
+            command.args(["--auto", &program]);
         }
         die_with_this_process(&mut command);
 
@@ -423,6 +456,7 @@ impl Hatari {
             collected,
             fifo,
             folder,
+            drive,
             version,
             machine: settings.machine,
             kind,
@@ -481,6 +515,9 @@ impl Hatari {
         // Hatari starts all the same with a floppy image it could not take.
         if floppy && !output.contains(INSERTED) {
             return Err(NOT_TAKEN.into());
+        }
+        if self.drive.is_some() && !output.contains(MOUNTED) {
+            return Err("Hatari did not take the folder as a hard drive".into());
         }
         Ok(())
     }
@@ -1703,6 +1740,7 @@ impl Hatari {
         let settings = Settings {
             tos: self.tos.clone(),
             floppy: Some(tried.clone()),
+            hard_drive: None,
             program: None,
             machine: self.machine,
             memory_kib: self.memory_kib,
@@ -1775,26 +1813,54 @@ impl Hatari {
     /// then one instruction further, as it is after a load: from there on, both are the same.
     pub async fn save_state(&mut self, to: &Path) -> Result<(), String> {
         free(to)?;
+        self.settled()?;
         let file = self.cleared("save")?;
         let told = self.ask("statesave save").await?;
         if !told.contains("Memory state file saved:") {
             return Err(format!("Hatari did not save the state:\n{}", said(&told)));
         }
-        let state = fs::read(&file)
-            .map_err(|why| why.to_string())
-            .and_then(|state| marked(state, &self.kind, self.held, &self.tos))
-            .map_err(|why| format!("Hatari did not save the state: {why}"))?;
+        let state = match &self.drive {
+            None => fs::read(&file)
+                .map_err(|why| why.to_string())
+                .and_then(|state| marked(state, &self.kind, self.held, &self.tos)),
+            Some(drive) => unpacked(&file).and_then(|mut state| {
+                drive::unnamed(&mut state, drive)?;
+                let kind = format!("{}{DRIVE}{:08x}", self.kind, drive::sum(drive)?);
+                marked(packed(&state)?, &kind, self.held, &self.tos)
+            }),
+        }
+        .map_err(|why| format!("Hatari did not save the state: {why}"))?;
         keep(to, &state)?;
         self.ask("s").await.map(drop)
+    }
+
+    /// Refuse a machine that has a file of its hard drive open to write. What it has written can
+    /// be still to go to the folder, and goes there when Hatari loads a state; and Hatari empties
+    /// some files as it opens them again.
+    fn settled(&self) -> Result<(), String> {
+        if let (Some(drive), Some(process)) = (&self.drive, self.child.id())
+            && let Some(file) = drive::written(process, drive)
+        {
+            return Err(format!(
+                "the machine has a file of its hard drive open to write, whose content is not \
+                 settled: {}",
+                file.display()
+            ));
+        }
+        Ok(())
     }
 
     /// Bring back a state that `save_state` wrote, on the same machine.
     pub async fn load_state(&mut self, from: &Path) -> Result<(), String> {
         let refused = |why: &dyn Display| format!("{}: {why}", from.display());
-        let state = fs::read(readable(from)?).map_err(|why| refused(&why))?;
+        let mut state = fs::read(readable(from)?).map_err(|why| refused(&why))?;
         // Hatari does not look at the checksum, nor whose state it is: it would go on with a
         // machine that never was.
         let (kind, held, tos) = kind(&state).map_err(|why| refused(&why))?;
+        let (kind, sum_then) = match kind.split_once(DRIVE) {
+            Some((kind, sum)) => (kind.to_owned(), Some(sum.to_owned())),
+            None => (kind, None),
+        };
         if kind != self.kind {
             let why = format!("is of another machine: {kind}. This one is {}", self.kind);
             return Err(format!("{} {why}", from.display()));
@@ -1809,6 +1875,26 @@ impl Hatari {
         if !kind.ends_with(&format!("{:08x}", sum(&image))) {
             let why = "is no longer the ROM image it was saved with";
             return Err(refused(&format!("{} {why}", tos.display())));
+        }
+        match (&self.drive, sum_then) {
+            (None, None) => {}
+            (Some(drive), Some(then)) => {
+                self.settled()?;
+                if format!("{:08x}", drive::sum(drive)?) != then {
+                    let why = "the files of the hard drive are no longer those it was saved with";
+                    return Err(refused(&why));
+                }
+                state = unpacked(from).map_err(|why| refused(&why))?;
+                drive::named(&mut state, drive).map_err(|why| refused(&why))?;
+            }
+            (None, Some(_)) => {
+                let why = "is of a machine with a hard drive, and this one has none";
+                return Err(format!("{} {why}", from.display()));
+            }
+            (Some(_), None) => {
+                let why = "is of a machine with no hard drive, and this one has one";
+                return Err(format!("{} {why}", from.display()));
+            }
         }
         self.restore(&state, held).await
     }
@@ -1850,6 +1936,13 @@ impl Hatari {
     /// it first: one that fails there costs this one nothing.
     pub async fn tried_state(&mut self, from: &Path, own: &[u8]) -> Result<Import, String> {
         let refused = |why: String| format!("{}: {why}", from.display());
+        if self.drive.is_some() {
+            return Err(
+                "a state that Hatari saved by itself is taken by a session with no hard \
+                        drive"
+                    .into(),
+            );
+        }
         let file = readable(from)?;
         let mut bytes = unpacked(&file).map_err(refused)?;
         let packed = File::open(&file).map_err(|why| refused(why.to_string()))?;
@@ -1885,6 +1978,7 @@ impl Hatari {
         let settings = Settings {
             tos: self.tos.clone(),
             floppy: None,
+            hard_drive: None,
             program: None,
             machine: self.machine,
             memory_kib: self.memory_kib,
@@ -2513,6 +2607,14 @@ fn kind(state: &[u8]) -> Result<(String, u8, PathBuf), String> {
     Ok((kind.into(), held, tos))
 }
 
+/// A state as Hatari writes it, a gzip file.
+fn packed(state: &[u8]) -> Result<Vec<u8>, String> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    io::Write::write_all(&mut packed, state)
+        .and_then(|()| packed.finish())
+        .map_err(|why| why.to_string())
+}
+
 /// The bytes of a state, out of the gzip file that Hatari writes, once they are checked against
 /// their checksum.
 fn unpacked(file: &Path) -> Result<Vec<u8>, String> {
@@ -2630,6 +2732,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            hard_drive: None,
             program: None,
             machine: Machine::St,
             memory_kib: 1024,
@@ -3039,6 +3142,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: Some(first.clone()),
+            hard_drive: None,
             program: None,
             machine: Machine::St,
             memory_kib: 1024,
@@ -3170,6 +3274,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            hard_drive: None,
             program: None,
             machine: Machine::St,
             memory_kib: 1024,
@@ -3276,6 +3381,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            hard_drive: None,
             program: None,
             machine: Machine::St,
             memory_kib: 1024,
@@ -3342,6 +3448,7 @@ mod tests {
         let settings = Settings {
             tos: env::var_os("TOS").expect("$TOS names a ROM image").into(),
             floppy: None,
+            hard_drive: None,
             program: None,
             machine: Machine::St,
             memory_kib: 1024,
