@@ -291,7 +291,8 @@ async fn call_on(
             }
             // As the tool is given it, for the same refusal.
             Said::PressKey(code, frames) => {
-                json!(press_key(hatari, &format!("{code:#04x}"), frames).await?)
+                let done = press_key(hatari, &format!("{code:#04x}"), frames).await;
+                json!(done.map(drop)?)
             }
             Said::MoveMouse(x, y) => json!(move_mouse(hatari, x, y).await?),
             Said::PointMouse(x, y, x_at, y_at) => {

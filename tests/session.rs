@@ -1200,7 +1200,7 @@ fn a_script_plays_a_scenario_with_keys_floppy_states_and_captures() {
     let text = format!(
         r#"local here = "{}"
         insert_floppy(here .. "disk.st")
-        press_key(0x39)
+        assert(press_key(0x39) == nil)
         freeze()
         insert_floppy(here .. "disk.st")
         write_memory(0x70000, "a")
@@ -2030,19 +2030,49 @@ fn a_key_that_hatari_does_not_take_at_the_next_frame_ends_the_session() {
 
 #[test]
 fn a_debugger_opened_by_hand_as_a_key_is_pressed_costs_no_session() {
-    let by_hand = "event() { [ -n \"$once\" ] || { once=1; debugger; }; }";
-    let hatari = False::with(SOUND, by_hand, "exit 0");
-    let mut server = hatari.server();
-    server.call("start", hatari.request()).unwrap();
+    // As the machine has the key, or later, while it is held.
+    let opens = "open() { [ -n \"$once\" ] || { once=1; debugger; }; }
+        hit() { echo ran >> \"$0.did\"; echo '2. CPU breakpoint condition(s) matched 1 times.'; }";
+    let at_once = "event() { echo \"$1\" >> \"$0.did\"; open; }";
+    let held = "event() { echo \"$1\" >> \"$0.did\"; down=1; }
+        value() { printf '= %%1 (bin), #%d (dec), $%x (hex)\\n' \"$1\" \"$1\"; [ -z \"$down\" ] || open; }";
+    for by_hand in [at_once, held] {
+        let hatari = False::with(SOUND, &format!("{opens}\n{by_hand}"), "exit 0");
+        let mut server = hatari.server();
+        server.call("start", hatari.request()).unwrap();
+        let refused = server
+            .call("press_key", json!({"scancode": "0x39"}))
+            .unwrap_err();
+        assert!(
+            refused.starts_with("the debugger was opened by hand"),
+            "{refused}"
+        );
+        server.call("registers", json!({})).unwrap();
+        // It stays where it was stopped, and has the release once it runs.
+        let did = || fs::read_to_string(hatari.path("hatari.did")).unwrap();
+        assert_eq!(did(), "keydown\n");
+        server.call("resume", json!({})).unwrap();
+        assert_eq!(did(), "keydown\nkeyup\n");
+    }
+}
+
+#[test]
+fn a_key_is_released_when_the_frame_of_its_press_is_cut_short() {
+    // The machine reads the press and its marker, and is reset.
+    let reset = "event() { echo \"$1\" >> \"$0.did\"; }
+        hit() {
+            read -r _ word value <&3; event \"$word\"; read -r _ word value <&3; value \"$value\"
+            echo '3. CPU breakpoint condition(s) matched 1 times.'
+        }";
+    let hatari = False::with(SOUND, reset, "exit 0");
+    let mut server = frozen(&hatari);
     let refused = server
         .call("press_key", json!({"scancode": "0x39"}))
         .unwrap_err();
-    assert!(
-        refused.starts_with("the debugger was opened by hand"),
-        "{refused}"
-    );
-    server.call("registers", json!({})).unwrap();
+    assert!(refused.starts_with("the machine was reset"), "{refused}");
     server.call("resume", json!({})).unwrap();
+    let did = fs::read_to_string(hatari.path("hatari.did")).unwrap();
+    assert_eq!(did, "keydown\nkeyup\n");
 }
 
 #[test]
