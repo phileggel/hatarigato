@@ -1,0 +1,2 @@
+# Empty on purpose: without this file, `cargo audit` takes the settings of the cargo home, which
+# can ignore an advisory.

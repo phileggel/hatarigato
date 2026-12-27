@@ -31,7 +31,8 @@ class Refused(Exception):
 def said(*command, cwd=ROOT, **more):
     done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, **more)
     if done.returncode:
-        raise Refused(f"{' '.join(map(str, command))}: {done.stderr.strip()}")
+        told = (done.stdout + done.stderr).strip()
+        raise Refused(f"{' '.join(map(str, command))}: {told}")
     return done.stdout
 
 
@@ -178,6 +179,8 @@ def built(out):
     if out.is_relative_to(ROOT):
         raise Refused(f"{out}: in the repository")
     out.mkdir(parents=True)
+    # It stops on a published vulnerability, and when the advisories cannot be fetched.
+    said("cargo", "audit")
     added = (HERE / "licences.txt").read_text()
     asked = ["--format-version", "1", "--locked", "--filter-platform", TARGET]
     metadata = json.loads(said("cargo", "metadata", *asked))

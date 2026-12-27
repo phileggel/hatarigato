@@ -6,7 +6,9 @@ import os
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = (
@@ -190,6 +192,27 @@ class TestArchive(Held):
         })
         digest = hashlib.sha256(made.read_bytes()).hexdigest()
         self.assertEqual(total.read_text(), f"{digest}  a-1.tar.gz\n")
+
+    def test_a_known_vulnerability_stops_it_before_the_build(self):
+        cargo = self.where / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            f'echo "$1" >> {self.where}/asked\n'
+            "echo 'ID: RUSTSEC-2020-0071'\n"
+            "echo 'error: 1 vulnerability found!' >&2\n"
+            "exit 1\n"
+        )
+        cargo.chmod(0o755)
+        path = f"{self.where}:{os.environ['PATH']}"
+        with unittest.mock.patch.dict(os.environ, PATH=path):
+            why = "(?s)RUSTSEC-2020-0071.*1 vulnerability found"
+            self.refused(why, archive.built, self.where / "out")
+        self.assertEqual((self.where / "asked").read_text(), "audit\n")
+
+    def test_no_advisory_is_ignored_by_the_settings_of_this_computer(self):
+        # Without it, cargo audit reads the one of the cargo home.
+        settings = archive.ROOT / ".cargo/audit.toml"
+        self.assertEqual(tomllib.loads(settings.read_text()), {})
 
 
 if __name__ == "__main__":
