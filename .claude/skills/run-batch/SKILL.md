@@ -17,7 +17,7 @@ owner's. `{flow}` is the `installPath` of `flow@daneel` for this project in
    name, only the audit and what follows it are left; with both, there is no batch to run:
    say so, and offer `/flow:plan-batch`. Else show the list and start: the owner's word was
    the yes.
-2. **Ask first.** Read every issue left and the code it names. What only the owner can
+2. **Ask first.** Read every issue left, as `/run-entry` does, and the code it names. What only the owner can
    answer is asked now, one question at a time, and each answer is recorded on its issue as
    `/run-entry` says. After that, a question is asked only for what the reading could not
    show.
