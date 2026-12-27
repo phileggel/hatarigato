@@ -6,6 +6,7 @@ import os
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -207,6 +208,11 @@ class TestArchive(Held):
             why = "(?s)RUSTSEC-2020-0071.*1 vulnerability found"
             self.refused(why, archive.built, self.where / "out")
         self.assertEqual((self.where / "asked").read_text(), "audit\n")
+
+    def test_no_advisory_is_ignored_by_the_settings_of_this_computer(self):
+        # Without it, cargo audit reads the one of the cargo home.
+        settings = archive.ROOT / ".cargo/audit.toml"
+        self.assertEqual(tomllib.loads(settings.read_text()), {})
 
 
 if __name__ == "__main__":
