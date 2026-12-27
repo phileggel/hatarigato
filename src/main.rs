@@ -55,8 +55,8 @@ struct StartRequest {
     floppy: Option<PathBuf>,
     /// Path of a folder that the machine has as its hard drive, C. The machine works on a copy: the
     /// folder is never changed. With a floppy too, the machine starts from the floppy. One that
-    /// holds only folders named by a letter from C on is as many drives. At most 512 MiB, and
-    /// a ROM of TOS 1.04 or later. Two files whose names are one in 8 and 3 characters are refused.
+    /// holds only folders named by a letter from C on, hidden files aside, is as many drives. At
+    /// most 512 MiB, and a ROM of TOS 1.04 or later. Two files whose names are one in 8 and 3 characters are refused.
     hard_drive: Option<PathBuf>,
     /// Path of a program on that floppy or that hard drive, such as `A:\FOLDER\NAME.PRG` or
     /// `C:\NAME.PRG`: the desktop runs it once the machine has started, with no key and no click.
