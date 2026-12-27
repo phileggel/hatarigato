@@ -92,6 +92,8 @@ time. Run by `bash`, it removes it: `bash /usr/bin/xvfb-run -a /path/to/hatariga
 
 - [Reference](docs/reference.md): every tool, and the command that runs a script
 - [Lua scripts](docs/lua.md): how to write one
+- [lpeek](https://github.com/phileggel/lpeek): a plugin of Claude Code to port an Atari ST game from
+  its binary, which reads the memory that hatarigato saves to a file
 - [ShirazMCP](https://github.com/shazz/ShirazMCP) (MIT): another project that drives Hatari
   for an agent, with a wider scope
 
