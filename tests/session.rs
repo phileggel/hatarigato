@@ -3653,6 +3653,16 @@ fn a_hard_drive_that_cannot_be_copied_whole_is_refused() {
     fs::write(drives.join("D/PROG.PRG"), "a program").unwrap();
     start(&drives, Some(r"D:\PROG.PRG")).unwrap();
     start(&drives, Some(r"C:\PROG.PRG")).unwrap_err();
+    // Hatari passes over a hidden name, and counts a file named by a letter as a drive.
+    for beside in [".DS_Store", "E"] {
+        fs::write(drives.join(beside), "").unwrap();
+        start(&drives, Some(r"D:\PROG.PRG")).unwrap();
+        for asked in [r"C:\PROG.PRG", r"C:\D\PROG.PRG", r"E:\PROG.PRG"] {
+            let refused = start(&drives, Some(asked)).unwrap_err();
+            assert!(refused.contains("not on the hard drive"), "{refused}");
+        }
+        fs::remove_file(drives.join(beside)).unwrap();
+    }
 
     let refused = start(&path("none"), None).unwrap_err();
     assert!(refused.contains("No such file"), "{refused}");

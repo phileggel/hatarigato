@@ -1396,3 +1396,23 @@ fn a_folder_is_a_hard_drive_and_never_changes() {
     server.call("stop", json!({})).unwrap();
     assert_eq!(files(&folder), before);
 }
+
+#[test]
+#[ignore = "needs a ROM image in $TOS"]
+fn a_program_is_started_from_its_drive_with_hidden_files_beside_the_drives() {
+    let held = tempfile::tempdir().unwrap();
+    for (drive, word) in [("C", 0x1111), ("D", 0x2222)] {
+        fs::create_dir(held.path().join(drive)).unwrap();
+        let program = held.path().join(drive).join("PROG.PRG");
+        fs::write(program, common::floppy::program(word)).unwrap();
+    }
+    fs::write(held.path().join(".DS_Store"), "").unwrap();
+    for (program, word) in [(r"C:\PROG.PRG", "1111"), (r"D:\PROG.PRG", "2222")] {
+        let mut server = started(json!({
+            "tos": tos(), "hard_drive": held.path(), "program": program, "window": false
+        }));
+        server.call("freeze", json!({})).unwrap();
+        let runs = json!({"condition": format!("($60000).w = ${word}"), "frames": 2000});
+        assert_eq!(server.call("run_until", runs).unwrap()["met"], true);
+    }
+}

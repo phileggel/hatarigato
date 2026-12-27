@@ -73,8 +73,8 @@ nothing.
 ## A folder as hard drive
 
 `start` takes a folder, which the machine has as its drive C, with a floppy or without one. A
-folder that holds only folders named by a letter, from C on, is as many drives. The machine works
-on a copy, of 512 MiB at most: what it writes is lost when the session ends, and the folder that
+folder that holds only folders named by a letter, from C on, hidden files aside, is as many drives.
+The machine works on a copy, of 512 MiB at most: what it writes is lost when the session ends, and the folder that
 was given never changes. A folder that cannot be copied whole is refused before the machine
 starts, and so is one where two names are the same once cut to the 8 and 3 characters of the ST.
 A ROM older than TOS 1.04 is refused too: Hatari's folders do not work well with it.

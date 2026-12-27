@@ -188,12 +188,12 @@ pub fn program(folder: &Path, path: &str) -> Result<String, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         name.to_ascii_uppercase()
     };
-    // A folder that holds only folders named by a letter is as many drives.
-    let first = children(folder);
-    let drives = !first.is_empty()
-        && first
-            .iter()
-            .all(|one| one.is_dir() && matches!(named(one).as_bytes(), [b'C'..=b'Z']));
+    // A folder that holds only names of one letter is as many drives. Hatari passes over a hidden
+    // name, and does not look whether the others are folders.
+    let mut first = children(folder);
+    first.retain(|one| !named(one).starts_with('.'));
+    let one_letter = |one| matches!(named(one).as_bytes(), [b'C'..=b'Z']);
+    let drives = !first.is_empty() && first.iter().all(|one| one_letter(one));
     let mut at = match (drives, letter) {
         (true, _) => {
             let mine = first
