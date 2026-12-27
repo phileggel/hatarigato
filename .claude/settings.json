@@ -7,7 +7,7 @@
       "source": {
         "source": "github",
         "repo": "phileggel/daneel",
-        "ref": "app--v0.31.0"
+        "ref": "flow--v0.18.0"
       }
     }
   }
