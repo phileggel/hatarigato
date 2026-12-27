@@ -1,4 +1,3 @@
-
 use super::*;
 
 /// For a test that opens a window, for as long as it lasts: another window that opens over it
