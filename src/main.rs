@@ -16,11 +16,16 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
+};
 use rmcp::service::RequestContext;
 use rmcp::{
-    RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport::stdio,
+    ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router,
+    transport::stdio,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,6 +41,8 @@ use hatari::{Ended, Folder, Hardware, Hatari, Machine, Registers, Settings, free
 /// What the server holds: the one session, when there is one.
 struct Hatarigato {
     session: Mutex<Option<Hatari>>,
+    /// Held by the call that is carried out: the others wait for it, and not for the session.
+    turn: Mutex<()>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1450,6 +1457,24 @@ impl ServerHandler for Hatarigato {
             Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
         )
     }
+
+    /// Every tool goes through here, one at a time.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let _turn = tokio::select! {
+            // Looked at first: a call that was cancelled is not carried out when its turn comes.
+            biased;
+            () = context.ct.cancelled() => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into());
+            }
+            turn = self.turn.lock() => turn,
+        };
+        let call = ToolCallContext::new(self, request, context);
+        Self::tool_router().call(call).await
+    }
 }
 
 fn main() -> ExitCode {
@@ -1490,6 +1515,7 @@ fn main() -> ExitCode {
 async fn serve() -> Result<(), Box<dyn Error>> {
     let server = Hatarigato {
         session: Mutex::new(None),
+        turn: Mutex::new(()),
     };
     server.serve(stdio()).await?.waiting().await?;
     Ok(())
