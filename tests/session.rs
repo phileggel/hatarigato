@@ -870,20 +870,69 @@ fn a_condition_that_is_none_is_refused_and_the_machine_stays() {
     }
 }
 
+/// What a `hit` that is not met tells first, for `begun`.
+const BEGUN: &str = ": > \"$0.ran\"";
+
+/// Wait until the machine runs for a call that was sent.
+fn begun(hatari: &False) {
+    let start = Instant::now();
+    while !fs::exists(hatari.path("hatari.ran")).unwrap() {
+        assert!(start.elapsed() < common::LIMIT, "the call never began");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Send a run whose condition is not met before the test does something else.
-fn run_on(server: &mut Server) {
+fn run_on(server: &mut Server, hatari: &False) {
     let call = json!({"name": "run_until", "arguments": {"condition": "pc = 1", "frames": 9}});
     server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
-    std::thread::sleep(Duration::from_millis(400));
+    begun(hatari);
+}
+
+#[test]
+fn a_call_cancelled_while_it_waits_for_another_is_not_carried_out() {
+    let held = format!(
+        "hit() {{ {BEGUN}; while [ ! -e \"$0.go\" ]; do sleep 0.05; done; \
+         echo '1. CPU breakpoint condition(s) matched 1 times.'; }}"
+    );
+    let hatari = False::with(SOUND, &held, "exit 0");
+    let mut server = frozen(&hatari);
+    run_on(&mut server, &hatari);
+    let calls = [
+        (
+            "write_memory",
+            json!({"address": "0x1000", "bytes": "4e71"}),
+        ),
+        ("save_state", json!({"file": hatari.path("state")})),
+        ("press_key", json!({"scancode": "0x39"})),
+        ("resume", json!({})),
+        ("stop", json!({})),
+    ];
+    for (id, (tool, arguments)) in (8..).zip(calls) {
+        let call = json!({"name": tool, "arguments": arguments});
+        server.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": call}));
+        server.send(json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+        }));
+    }
+    // Once this is answered, all that was sent before is read.
+    server.request(20, "ping", json!({}));
+    fs::write(hatari.path("hatari.go"), "").unwrap();
+    assert_eq!(server.answer(7)["structuredContent"]["met"], true);
+    let kept = json!({"address": "0x1000", "length": 2});
+    assert_eq!(server.call("read_memory", kept).unwrap()["bytes"], "0000");
+    let refused = server.call("freeze", json!({})).unwrap_err();
+    assert_eq!(refused, "the machine is frozen");
+    assert!(!fs::exists(hatari.path("state")).unwrap());
 }
 
 #[test]
 fn a_cancelled_run_leaves_the_machine_frozen_with_no_breakpoint() {
     // Left armed, a breakpoint would stop the machine that `resume` lets go.
-    let once = "hit() { [ -n \"$ran\" ] && kill -SEGV $$; ran=1; false; }";
-    let hatari = False::with(SOUND, once, "exit 0");
+    let once = format!("hit() {{ [ -n \"$ran\" ] && kill -SEGV $$; ran=1; {BEGUN}; false; }}");
+    let hatari = False::with(SOUND, &once, "exit 0");
     let mut server = frozen(&hatari);
-    run_on(&mut server);
+    run_on(&mut server, &hatari);
     server.send(json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
     }));
@@ -897,10 +946,10 @@ fn a_cancelled_run_leaves_the_machine_frozen_with_no_breakpoint() {
 
 #[test]
 fn a_client_that_leaves_during_a_run_leaves_no_hatari() {
-    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let hatari = False::with(SOUND, &format!("hit() {{ {BEGUN}; false; }}"), "exit 0");
     let mut server = frozen(&hatari);
     let pid = children(server.child.id())[0];
-    run_on(&mut server);
+    run_on(&mut server, &hatari);
     server.close_stdin();
     assert!(gone(pid));
     assert_eq!(hatari.sessions(), 0);
@@ -2188,12 +2237,12 @@ fn successive_frames_are_kept_in_an_empty_folder_only() {
 
 #[test]
 fn a_cancelled_capture_of_frames_keeps_nothing_and_leaves_the_machine_frozen() {
-    let hatari = False::with(SOUND, "hit() { false; }", "exit 0");
+    let hatari = False::with(SOUND, &format!("hit() {{ {BEGUN}; false; }}"), "exit 0");
     let mut server = frozen(&hatari);
     let folder = hatari.path("new");
     let call = json!({"name": "capture_frames", "arguments": {"folder": folder, "frames": 5}});
     server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call}));
-    std::thread::sleep(Duration::from_millis(400));
+    begun(&hatari);
     server.send(json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
     }));
