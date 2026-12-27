@@ -1,0 +1,27 @@
+#!/bin/sh
+# lengths <commit of main>: the length of each source file (CLAUDE.md, Work). Tests have no
+# limit: what is in tests/, and the tests.rs of a module.
+most=600
+
+git rev-parse -q --verify "$1^{commit}" >/dev/null || {
+    echo "RED: $1 is not known: the source files cannot be compared with main"
+    exit 1
+}
+told=$(
+    git -c core.quotePath=off ls-files '*.rs' '*.py' |
+        grep -Ev '^tests/|/tests\.rs$' |
+        while IFS= read -r file; do
+            now=$(grep -c '' "$file")
+            [ "$now" -gt "$most" ] || continue
+            before=$(git show "$1:$file" 2>/dev/null | grep -c '')
+            if [ "$before" -le "$most" ]; then
+                echo "RED: $file has $now lines, and $most at most"
+            elif [ "$now" -gt "$before" ]; then
+                echo "RED: $file has $now lines, and $before on main: one over $most does not grow"
+            fi
+        done
+)
+[ -z "$told" ] || {
+    echo "$told"
+    exit 1
+}

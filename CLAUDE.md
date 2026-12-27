@@ -44,9 +44,13 @@ and this file and the project's documents hold only what is this project's own.
   Scopes are the tool groups: `session`, `machine`, `state`, `screen`. The description is
   imperative, starts in lowercase, is at most 100 characters and ends with no period. A
   body is five lines at most, and carries no `Co-Authored-By`.
-- The gate is the pre-push hook: `cargo fmt --check`, `cargo clippy` with no warning,
-  `cargo test`, and `ruff` and the tests for what is in Python. Once per clone:
-  `git config core.hooksPath .githooks`. The `Quality` workflow runs the same on GitHub.
+- A source file, in Rust or in Python, has 600 lines at most. Its tests go in a file of their
+  own, `tests.rs` in the folder of the module or in `tests/`, which has no limit. A file that is
+  already over it does not get longer than on `main`.
+- The gate is the pre-push hook: the length of the source files, `cargo fmt --check`,
+  `cargo clippy` with no warning, `cargo test`, and `ruff` and the tests for what is in Python.
+  Once per clone: `git config core.hooksPath .githooks`. The `Quality` workflow runs the same on
+  GitHub.
 - A change to a tool is also run on a real Hatari:
   `TOS=<image> xvfb-run -a cargo test -- --ignored`.
 - Every change, once committed and before it is pushed, gets one `/code-review medium`:
