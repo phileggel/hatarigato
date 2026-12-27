@@ -17,7 +17,9 @@ The owner's word starts it, and the owner alone publishes it. A release is made 
 2. **The number.** A pull request `chore: set the version to X` changes `Cargo.toml` and
    `Cargo.lock` alone, and lands as `CLAUDE.md` says. Wait until `Quality` is green on `main`.
 3. **The archive.** `python3 .claude/skills/release/archive.py <a new folder>`, on `main`, the
-   folder outside the repository. It refuses what a release must not be, and a clone that
+   folder outside the repository. It first runs `cargo audit`
+   (`cargo install --locked cargo-audit`), and stops on a dependency with a known vulnerability,
+   which is updated by a pull request. It refuses what a release must not be, and a clone that
    changes while it builds: leave it alone meanwhile. A licence that it asks for goes in `licences.txt`, by a pull request, and the archive is made again.
 4. **Try it.** Unpack the archive, and run a script with that program and a real ROM image, for
    each `feat` that `hatarigato run` can show.
