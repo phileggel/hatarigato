@@ -1303,7 +1303,7 @@ impl Hatari {
     pub async fn press_key(&mut self, scancode: u8, frames: u16) -> Result<(), String> {
         self.hold_back(true).await?;
         let done = self.key(scancode, frames).await;
-        done.and(self.hold_back(false).await)
+        self.let_go(done).await
     }
 
     /// Keep a fast machine at its own speed for as long as a key or a button is held, or let it
@@ -1313,6 +1313,16 @@ impl Hatari {
             self.tell(&format!("hatari-debug {}", speed(!held))).await?;
         }
         Ok(())
+    }
+
+    /// Hold a fast machine back no more, whatever came of it. A machine that is gone or was frozen
+    /// by hand is told first, unless that is what came of it.
+    async fn let_go(&mut self, done: Result<(), String>) -> Result<(), String> {
+        if done.is_err() && self.ended() {
+            return done;
+        }
+        self.hold_back(false).await?;
+        done
     }
 
     async fn key(&mut self, scancode: u8, frames: u16) -> Result<(), String> {
@@ -1495,8 +1505,8 @@ impl Hatari {
             };
             done = done.and(up);
         }
-        self.untraced(done).await?;
-        self.hold_back(false).await
+        let done = self.untraced(done).await;
+        self.let_go(done).await
     }
 
     /// Click the left button of the machine's mouse twice, as fast as its desktop wants

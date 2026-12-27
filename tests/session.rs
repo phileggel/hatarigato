@@ -2129,6 +2129,35 @@ fn a_debugger_opened_by_hand_as_a_key_is_pressed_costs_no_session() {
 }
 
 #[test]
+fn what_stops_the_machine_as_it_gets_its_speed_back_is_told_before_a_refused_key() {
+    // The third time that it is told its speed: fast, then held back for the key, then fast.
+    for (stops, why, then) in [
+        ("kill -SEGV $$", "Hatari ended", "no session is up"),
+        (
+            "[ -n \"$once\" ] || { once=1; debugger; }",
+            "the debugger was opened by hand",
+            "the machine is frozen",
+        ),
+    ] {
+        let first = format!(
+            "event() {{ echo 'unrecognized event'; }}
+            value() {{
+                [ \"$(grep -c . \"$0.speed\" 2> /dev/null)\" != 3 ] || {{ {stops}; }}
+                printf '= %%1 (bin), #%d (dec), $%x (hex)\\n' \"$1\" \"$1\"
+            }}"
+        );
+        let hatari = False::with(SOUND, &first, "exit 0");
+        let mut server = hatari.server();
+        server.call("start", hatari.request()).unwrap();
+        server.call("fast_forward", json!({"on": true})).unwrap();
+        let key = json!({"scancode": "0x39"});
+        let refused = server.call("press_key", key).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(server.call("freeze", json!({})).unwrap_err(), then);
+    }
+}
+
+#[test]
 fn a_key_is_released_when_the_frame_of_its_press_is_cut_short() {
     // The machine reads the press and its marker, and is reset.
     let reset = "event() { echo \"$1\" >> \"$0.did\"; }

@@ -1028,6 +1028,36 @@ fn a_double_click_opens_an_icon_each_time() {
 }
 
 #[test]
+#[ignore = "needs a ROM image in $TOS and a display"]
+fn a_click_that_is_not_told_leaves_a_fast_machine_fast() {
+    let _alone = alone();
+    let mut server = started(json!({"tos": tos()}));
+    server.call("freeze", json!({})).unwrap();
+    server.call("run_until", json!({"frames": 300})).unwrap();
+    // move.b #$12,$fffffc02.w: the keyboard chip tells no more of the mouse. Then, for ever,
+    // addq.l #1,d0; bra.s
+    let code = json!({"address": "0x70000", "bytes": "11fc0012fc02528060fc"});
+    server.call("write_memory", code).unwrap();
+    let mut counted = |fast: bool| {
+        let values = json!({"values": {"sr": "0x2700", "pc": "0x70000", "d0": "0x0"}});
+        server.call("write_registers", values).unwrap();
+        server.call("fast_forward", json!({"on": fast})).unwrap();
+        server.call("resume", json!({})).unwrap();
+        let click = json!({"button": "left", "action": "click"});
+        let refused = server.call("mouse_button", click).unwrap_err();
+        assert!(refused.contains("told nothing"), "{refused}");
+        // Before it is frozen: `resume` would give it the speed again.
+        std::thread::sleep(Duration::from_secs(2));
+        server.call("freeze", json!({})).unwrap();
+        let now = server.call("registers", json!({})).unwrap();
+        let count = now["d"][0].as_str().unwrap().trim_start_matches("0x");
+        u32::from_str_radix(count, 16).unwrap()
+    };
+    let (slow, fast) = (counted(false), counted(true));
+    assert!(fast > 3 * slow, "{fast} fast, and {slow} at its own speed");
+}
+
+#[test]
 #[ignore = "needs a ROM image in $TOS"]
 fn a_script_calls_a_routine_with_the_registers_it_chose() {
     let mut server = started(json!({"tos": tos(), "window": false}));
