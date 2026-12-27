@@ -4,16 +4,19 @@
 most=600
 
 git rev-parse -q --verify "$1^{commit}" >/dev/null || {
-    echo "RED: $1 is not known: the source files cannot be compared with main"
+    echo "RED: main, '$1', is not known: the source files cannot be compared with main"
     exit 1
 }
+# One that was moved is compared with what it was: status, old name, new name.
+moved=$(git -c core.quotePath=off diff -M --diff-filter=R --name-status "$1" HEAD)
 told=$(
     git -c core.quotePath=off ls-files '*.rs' '*.py' |
         grep -Ev '^tests/|/tests\.rs$' |
         while IFS= read -r file; do
             now=$(grep -c '' "$file")
             [ "$now" -gt "$most" ] || continue
-            before=$(git show "$1:$file" 2>/dev/null | grep -c '')
+            was=$(printf '%s\n' "$moved" | awk -F '\t' -v new="$file" '$3 == new { print $2 }')
+            before=$(git show "$1:${was:-$file}" 2>/dev/null | grep -c '')
             if [ "$before" -le "$most" ]; then
                 echo "RED: $file has $now lines, and $most at most"
             elif [ "$now" -gt "$before" ]; then

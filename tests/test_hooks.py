@@ -210,10 +210,43 @@ class TestLengths(Hooks):
         self.assertEqual(code, 1)
         self.assertIn("src/a.rs has 701 lines, and 700 on main", told)
 
+    def test_a_file_that_was_moved_is_compared_with_what_it_was(self):
+        for lines, code in ((650, 0), (700, 0), (701, 1)):
+            with self.subTest(lines=lines):
+                where = self.repo("main")
+                text = "".join(f"line {n}\n" for n in range(701))
+                (where / "a.rs").write_text("".join(text.splitlines(True)[:700]))
+                self.git(where, "add", "-A")
+                self.git(where, "commit", "-q", "-m", "docs: a commit")
+                self.git(where, "mv", "a.rs", "b c.rs")
+                (where / "b c.rs").write_text("".join(text.splitlines(True)[:lines]))
+                self.git(where, "commit", "-q", "-a", "-m", "docs: a commit")
+                done = self.run_hook(HOOKS / "lengths", "HEAD^", cwd=where)
+                self.assertEqual(done.returncode, code, done.stdout)
+
+    def test_the_hook_passes_a_file_that_only_main_made_shorter(self):
+        where = self.repo("main")
+        shutil.copytree(HOOKS, where / ".githooks")
+        (where / "a.rs").write_text("x\n" * 700)
+        self.git(where, "add", "-A")
+        self.git(where, "commit", "-q", "-m", "docs: a commit")
+        self.git(where, "switch", "-q", "-c", "docs/a-change")
+        self.git(where, "commit", "-q", "--allow-empty", "-m", "docs: a commit")
+        self.git(where, "switch", "-q", "main")
+        (where / "a.rs").write_text("x\n" * 650)
+        self.git(where, "commit", "-q", "-a", "-m", "docs: a commit")
+        self.git(where, "update-ref", "refs/remotes/origin/main", "main")
+        self.git(where, "switch", "-q", "docs/a-change")
+        ref = "refs/heads/x 1111 refs/heads/x 2222\n"
+        done = self.run_hook(where / ".githooks/pre-push", cwd=where, stdin=ref)
+        self.assertNotIn("RED", done.stdout)
+        # It went on to the gate, which has no test to find here.
+        self.assertNotEqual(done.stderr, "")
+
     def test_a_main_that_is_not_known_is_refused(self):
         done = self.run_hook(HOOKS / "lengths", "origin/main", cwd=self.repo("main", 1))
         self.assertEqual(done.returncode, 1)
-        self.assertIn("origin/main is not known", done.stdout)
+        self.assertIn("main, 'origin/main', is not known", done.stdout)
 
 
 if __name__ == "__main__":

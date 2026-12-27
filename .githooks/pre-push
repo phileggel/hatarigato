@@ -17,7 +17,8 @@ if [ -n "$(git status --porcelain)" ]; then
     git status --short
     exit 1
 fi
-.githooks/lengths origin/main || exit 1
+# Against where the branch left main: what main made shorter since is not its doing.
+.githooks/lengths "$(git merge-base origin/main HEAD)" || exit 1
 python3 -m unittest discover -s tests -t . || exit 1
 ruff check . || exit 1
 cargo fmt --check || exit 1
