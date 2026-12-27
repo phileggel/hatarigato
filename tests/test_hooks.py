@@ -165,5 +165,89 @@ class TestNoPushToMain(Hooks):
                 self.assertNotEqual(done.stderr, "")
 
 
+class TestLengths(Hooks):
+    """`lengths`: a source file against the limit, and against what it was on main."""
+
+    def verdict(self, before, after):
+        """Its answer for files of so many lines, on main and then on the branch."""
+        where = self.repo("main", commits=1)
+        for files in (before, after):
+            for name, lines in files.items():
+                (where / name).parent.mkdir(parents=True, exist_ok=True)
+                (where / name).write_text("x\n" * lines)
+            self.git(where, "add", "-A")
+            self.git(where, "commit", "-q", "--allow-empty", "-m", "docs: a commit")
+        done = self.run_hook(HOOKS / "lengths", "HEAD^", cwd=where)
+        self.assertEqual(done.stderr, "")
+        return done.returncode, done.stdout
+
+    def test_a_file_within_the_limit_or_no_longer_than_it_was_passes(self):
+        for before, after in (
+            ({}, {"src/a.rs": 600, "a b.py": 600}),
+            ({"src/a.rs": 700}, {}),
+            ({"src/a.rs": 700}, {"src/a.rs": 700}),
+            ({"src/a.rs": 700}, {"src/a.rs": 650}),
+            ({}, {"src/a/tests.rs": 601, "tests/a.rs": 601, "tests/b/c.py": 601}),
+            ({}, {"Cargo.lock": 601, "docs/a.md": 601}),
+        ):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(self.verdict(before, after), (0, ""))
+
+    def test_a_file_that_goes_over_the_limit_is_refused(self):
+        for before, after in (
+            ({}, {"src/a.rs": 601}),
+            ({}, {"a b.py": 601}),
+            ({"src/a.rs": 600}, {"src/a.rs": 601}),
+            ({}, {"src/contests.rs": 601}),
+        ):
+            with self.subTest(before=before, after=after):
+                code, told = self.verdict(before, after)
+                self.assertEqual(code, 1)
+                self.assertIn("601 lines, and 600 at most", told)
+
+    def test_a_file_over_the_limit_that_grows_is_refused(self):
+        code, told = self.verdict({"src/a.rs": 700}, {"src/a.rs": 701})
+        self.assertEqual(code, 1)
+        self.assertIn("src/a.rs has 701 lines, and 700 on main", told)
+
+    def test_a_file_that_was_moved_is_compared_with_what_it_was(self):
+        for lines, code in ((650, 0), (700, 0), (701, 1)):
+            with self.subTest(lines=lines):
+                where = self.repo("main")
+                text = "".join(f"line {n}\n" for n in range(701))
+                (where / "a.rs").write_text("".join(text.splitlines(True)[:700]))
+                self.git(where, "add", "-A")
+                self.git(where, "commit", "-q", "-m", "docs: a commit")
+                self.git(where, "mv", "a.rs", "b c.rs")
+                (where / "b c.rs").write_text("".join(text.splitlines(True)[:lines]))
+                self.git(where, "commit", "-q", "-a", "-m", "docs: a commit")
+                done = self.run_hook(HOOKS / "lengths", "HEAD^", cwd=where)
+                self.assertEqual(done.returncode, code, done.stdout)
+
+    def test_the_hook_passes_a_file_that_only_main_made_shorter(self):
+        where = self.repo("main")
+        shutil.copytree(HOOKS, where / ".githooks")
+        (where / "a.rs").write_text("x\n" * 700)
+        self.git(where, "add", "-A")
+        self.git(where, "commit", "-q", "-m", "docs: a commit")
+        self.git(where, "switch", "-q", "-c", "docs/a-change")
+        self.git(where, "commit", "-q", "--allow-empty", "-m", "docs: a commit")
+        self.git(where, "switch", "-q", "main")
+        (where / "a.rs").write_text("x\n" * 650)
+        self.git(where, "commit", "-q", "-a", "-m", "docs: a commit")
+        self.git(where, "update-ref", "refs/remotes/origin/main", "main")
+        self.git(where, "switch", "-q", "docs/a-change")
+        ref = "refs/heads/x 1111 refs/heads/x 2222\n"
+        done = self.run_hook(where / ".githooks/pre-push", cwd=where, stdin=ref)
+        self.assertNotIn("RED", done.stdout)
+        # It went on to the gate, which has no test to find here.
+        self.assertNotEqual(done.stderr, "")
+
+    def test_a_main_that_is_not_known_is_refused(self):
+        done = self.run_hook(HOOKS / "lengths", "origin/main", cwd=self.repo("main", 1))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("main, 'origin/main', is not known", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
