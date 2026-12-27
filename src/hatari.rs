@@ -1495,8 +1495,8 @@ impl Hatari {
             };
             done = done.and(up);
         }
-        self.untraced(done).await?;
-        self.hold_back(false).await
+        let done = self.untraced(done).await;
+        done.and(self.hold_back(false).await)
     }
 
     /// Click the left button of the machine's mouse twice, as fast as its desktop wants
